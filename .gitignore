@@ -1,3 +1,11 @@
+AGENTS.md
+commit-message.txt
+
+# AI agent session data
+.omo/
+.opencode
+.claude
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
