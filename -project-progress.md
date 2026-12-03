@@ -1,0 +1,326 @@
+Master Checklist DirectP2P
+1. Fondasi proyek dan environment
+- [ ] Struktur proyek dan dokumentasi
+  - [x] Struktur dasar repository
+  - [ ] Dokumentasi struktur file (docs/struktur-file.md) selalu diperbarui
+  - [ ] Dokumentasi setup dan instalasi
+  - [ ] Dokumentasi konfigurasi environment
+- [ ] Environment aplikasi
+  - [ ] Python virtual environment (venv)
+  - [ ] Pencatatan versi Python dan dependensi
+  - [ ] Pengujian kompatibilitas Windows
+  - [ ] Pengujian kompatibilitas Linux
+- [ ] Identitas perangkat
+  - [ ] UUID permanen per instalasi
+  - [ ] Penyimpanan identitas lokal
+  - [ ] Pemulihan identitas ketika aplikasi dijalankan ulang
+2. Network Layer
+- [~] UDP Device Discovery
+  - [x] UDP Broadcast dan Unicast dasar
+  - [x] Enumerasi interface jaringan
+  - [x] Penggunaan psutil, ipaddress, dan socket
+  - [ ] Directed broadcast pada seluruh interface yang memenuhi syarat
+  - [ ] Broadcast otomatis setiap 5 detik
+  - [ ] Rescan manual
+  - [ ] Status peer Online/Offline
+  - [ ] Penghapusan peer setelah 2 menit offline
+  - [ ] Pencegahan entri perangkat duplikat
+  - [ ] Validasi datagram dan batas ukuran UDP
+- [~] TCP Networking
+  - [x] TCP listener dasar
+  - [x] Port 38471 dan bind 0.0.0.0
+  - [x] Penanganan koneksi masuk
+  - [x] Penolakan koneksi ketika sesi aktif (BUSY)
+  - [ ] Outbound TCP connection helper
+  - [ ] Message loop setelah koneksi diterima
+  - [ ] Pengelolaan lifecycle koneksi
+  - [ ] Connection timeout dan send timeout
+  - [ ] Mekanisme penutupan koneksi yang konsisten
+  - [ ] Progress callback dan sinyal penyelesaian sesi
+3. Protocol Layer
+- [x] TCP framing dasar
+  - [x] Length Prefix 4-byte big-endian
+  - [x] JSON Header
+  - [x] Binary Payload
+  - [x] recv_exact()
+  - [x] Batas header 32 KiB
+  - [x] Batas payload 1 MiB
+  - [x] Protocol version 1
+  - [x] Validasi tipe pesan dan field wajib
+- [ ] Integrasi seluruh pesan protokol
+  - [ ] OFFER
+  - [ ] ACCEPT
+  - [ ] REJECT
+  - [ ] CHUNK
+  - [ ] ACK
+  - [ ] PAUSE
+  - [ ] PAUSE_ACK
+  - [ ] RESUME
+  - [ ] RESUME_ACCEPT
+  - [ ] RESUME_REJECT
+  - [ ] CANCEL
+  - [ ] COMPLETE
+  - [ ] COMPLETE_ACK
+- [ ] Penyempurnaan kontrak protokol
+  - [ ] Field opsional setiap pesan
+  - [ ] Validasi tipe dan nilai field
+  - [ ] Reason code dan semantik respons
+  - [ ] Penanganan pesan malformed
+  - [ ] Sinkronisasi BUSY dengan Protocol Contract
+4. Transfer State Model
+Selesai
+- [x] File State
+  - [x] Definisi seluruh File State
+  - [x] Aturan transisi File State
+  - [x] Validasi transisi yang diperbolehkan
+  - [x] Penanganan transisi tidak valid
+- [x] Session State
+  - [x] Definisi seluruh Session State
+  - [x] Aturan transisi Session State
+  - [x] Validasi transisi yang diperbolehkan
+- [x] State Guard
+  - [x] Pencegahan operasi pada state yang tidak sesuai
+  - [x] Penanganan state terminal
+- [x] Unit tests State Model
+5. File Integrity Utilities dan Chunk Reader
+- [ ] SHA-256 Utilities
+  - [ ] Streaming SHA-256
+  - [ ] Perhitungan hash tanpa memuat seluruh file ke RAM
+  - [ ] Penanganan file kosong dan file besar
+- [ ] Source Fingerprint
+  - [ ] Pengambilan file_size
+  - [ ] Pengambilan mtime_ns
+  - [ ] Penyimpanan SHA-256 sumber
+  - [ ] Validasi berurutan file_size → mtime_ns → SHA-256
+  - [ ] Penanganan sumber hilang atau berubah
+- [ ] Chunk Reader
+  - [ ] Membaca data berdasarkan offset
+  - [ ] Batas chunk 1 MiB
+  - [ ] Penanganan chunk terakhir yang lebih kecil
+  - [ ] Penanganan file kosong
+  - [ ] Validasi offset dan batas file
+- [ ] Unit tests Integrity dan Chunk Reader
+6. SQLite Storage Layer
+- [x] Storage Contract — tahap desain
+  - [x] Rancangan tabel transfers
+  - [x] Rancangan tabel transfer_files
+  - [x] Rancangan API Storage
+  - [x] Rancangan transaksi dan checkpoint
+  - [x] Rancangan metadata resume
+  - [x] Rancangan persistent device_id
+  - [x] Rancangan penghapusan metadata dan riwayat
+- [ ] Storage Implementation
+  - [ ] Pembuatan database SQLite
+  - [ ] Pembuatan tabel dan constraint
+  - [ ] Primary key dan foreign key
+  - [ ] Unique constraint dan index
+  - [ ] Membuat session transfer
+  - [ ] Menyimpan daftar file dalam session
+  - [ ] Membaca session dan file
+  - [ ] Memperbarui Session State dan File State
+  - [ ] Memperbarui checkpoint secara transaksional
+  - [ ] Query interrupted/resumable transfers
+  - [ ] Persistent device ID
+  - [ ] Penghapusan metadata yang aman
+  - [ ] Riwayat transfer
+- [ ] Storage Tests
+  - [ ] CRUD session dan file
+  - [ ] Validasi foreign key dan constraint
+  - [ ] Konsistensi transaksi
+  - [ ] Checkpoint persistence setelah restart
+  - [ ] Pengujian penghapusan metadata
+7. Temporary File dan Durability
+- [ ] .part File Writer
+  - [ ] Membuat file sementara
+  - [ ] Menulis chunk berdasarkan offset
+  - [ ] flush()
+  - [ ] fsync()
+  - [ ] Menangani penulisan yang gagal
+- [ ] Checkpoint Recovery
+  - [ ] Membandingkan ukuran .part dengan checkpoint
+  - [ ] Truncate jika ukuran .part lebih besar
+  - [ ] Menolak resume jika .part lebih kecil
+  - [ ] Mengenali chunk duplikat
+  - [ ] Mengirim ulang ACK tanpa menulis ulang chunk
+- [ ] File Finalization
+  - [ ] Verifikasi SHA-256 file hasil penerimaan
+  - [ ] Finalisasi file secara aman
+  - [ ] Penanganan konflik nama file
+  - [ ] Pilihan Overwrite, Rename, dan Skip
+  - [ ] Menjaga file lama sampai file baru terverifikasi
+8. Transfer Engine
+- [ ] Sender Engine
+  - [ ] Menyiapkan metadata penawaran
+  - [ ] Mengirim OFFER
+  - [ ] Menunggu ACCEPT atau REJECT
+  - [ ] Mengirim chunk secara berurutan
+  - [ ] Stop-and-Wait
+  - [ ] Menunggu dan memvalidasi ACK
+  - [ ] Merespons perintah Pause
+  - [ ] Merespons perintah Resume
+  - [ ] Merespons perintah Cancel
+  - [ ] Mengirim COMPLETE
+- [ ] Receiver Engine
+  - [ ] Menerima dan memvalidasi OFFER
+  - [ ] Meminta persetujuan pengguna
+  - [ ] Mengirim ACCEPT atau REJECT
+  - [ ] Menerima dan memvalidasi chunk
+  - [ ] Menulis .part
+  - [ ] Melakukan durability checkpoint
+  - [ ] Mengirim ACK setelah checkpoint berhasil
+  - [ ] Mengirim PAUSE_ACK
+  - [ ] Menangani COMPLETE dan COMPLETE_ACK
+- [ ] Transfer Queue
+  - [ ] Satu sesi aktif
+  - [ ] Beberapa file dalam satu sesi
+  - [ ] Pengiriman file secara berurutan
+  - [ ] Melanjutkan antrean setelah file selesai
+  - [ ] Menghentikan antrean ketika file Failed
+9. Resume dan Recovery
+- [ ] Resume Negotiation
+  - [ ] Receiver mengirim RESUME
+  - [ ] Sender memvalidasi identitas dan sesi
+  - [ ] Sender memvalidasi file sumber
+  - [ ] Receiver memvalidasi .part dan checkpoint
+  - [ ] Kedua pihak menyepakati offset
+  - [ ] RESUME_ACCEPT
+  - [ ] RESUME_REJECT
+- [ ] Recovery setelah restart
+  - [ ] Mendeteksi session yang belum selesai
+  - [ ] Memuat metadata transfer
+  - [ ] Memulihkan status Interrupted
+  - [ ] Memulihkan daftar file dan checkpoint
+  - [ ] Mempertahankan file yang sudah Completed
+  - [ ] Tidak mengirim ulang file yang sudah Completed
+- [ ] Retry
+  - [ ] Retry dari status Failed
+  - [ ] Validasi ulang sumber
+  - [ ] Mengulang dari offset 0 jika SHA-256 mismatch
+  - [ ] Membersihkan data .part yang terbukti tidak valid
+- [ ] Skip
+  - [ ] Mengubah file Failed menjadi Skipped
+  - [ ] Melanjutkan antrean
+- [ ] Cancel Session
+  - [ ] Membatalkan seluruh file yang belum selesai
+  - [ ] Mempertahankan file Completed
+  - [ ] Membersihkan .part dan metadata resume yang relevan
+10. Transfer Lifecycle dan Timeout
+- [ ] Integrasi State Model dengan Transfer Engine
+- [ ] Sinkronisasi Session State dan File State
+- [ ] Penanganan timeout
+  - [ ] OFFER_TIMEOUT = 20
+  - [ ] ACK_TIMEOUT = 20
+  - [ ] RESUME_TIMEOUT = 20
+  - [ ] TCP_CONNECT_TIMEOUT = 20
+- [ ] Penanganan koneksi terputus
+- [ ] Mengubah status menjadi Interrupted ketika koneksi terputus
+- [ ] Tidak melakukan automatic retry/backoff
+- [ ] Menangani error secara konsisten tanpa merusak state
+11. File Access dan Storage Destination
+- [ ] File Picker
+  - [ ] Integrasi tkinter.filedialog
+  - [ ] Pemilihan satu atau beberapa file
+- [ ] Sender Allowlist
+  - [ ] Konfigurasi direktori yang diizinkan
+  - [ ] Validasi path sumber terhadap allowlist
+  - [ ] Menolak akses ke luar allowlist
+- [ ] Receiver Destination
+  - [ ] Menentukan Documents secara cross-platform
+  - [ ] Membuat folder Documents/DirectP2P/
+  - [ ] Membuat subfolder per sesi
+  - [ ] Sanitasi nama file
+  - [ ] Mencegah path traversal
+- [ ] Konflik file
+  - [ ] Overwrite
+  - [ ] Rename
+  - [ ] Skip
+12. TUI dan User Interaction
+- [ ] Main Screen
+  - [ ] Daftar perangkat ditemukan
+  - [ ] Status Online/Offline
+  - [ ] Informasi perangkat
+  - [ ] Navigasi utama
+- [ ] Send Flow
+  - [ ] Memilih file
+  - [ ] Memilih perangkat tujuan
+  - [ ] Mengirim penawaran
+- [ ] Receive Flow
+  - [ ] Popup persetujuan OFFER
+  - [ ] Accept dan Reject
+- [ ] Transfer View
+  - [ ] Progres keseluruhan sesi
+  - [ ] Progres per file
+  - [ ] Kecepatan transfer
+  - [ ] ETA
+  - [ ] Status file
+  - [ ] Detail transfer
+- [ ] Transfer Controls
+  - [ ] Pause
+  - [ ] Resume
+  - [ ] Retry
+  - [ ] Skip
+  - [ ] Cancel Session
+- [ ] Interrupted Transfers
+  - [ ] Popup saat aplikasi dibuka ulang
+  - [ ] Ringkasan file dan progres
+  - [ ] Resume
+  - [ ] Cancel Session
+- [ ] History
+  - [ ] Daftar riwayat transfer
+  - [ ] Detail hasil transfer
+  - [ ] Penghapusan riwayat secara manual
+13. Security dan Error Handling
+- [ ] Validasi semua pesan sebelum mengubah state atau menulis data
+- [ ] Validasi UUID
+- [ ] Validasi ukuran header dan payload
+- [ ] Validasi nama file dan path tujuan
+- [ ] Path traversal prevention
+- [ ] Pembatasan akses file sumber dengan allowlist
+- [ ] Penanganan koneksi dan pesan malformed
+- [ ] Penanganan file sumber yang hilang atau berubah
+- [ ] Penanganan disk penuh atau kegagalan penyimpanan
+- [ ] Penanganan konflik port
+- [ ] Penanganan kegagalan permission filesystem
+- [ ] Evaluasi TLS opsional sesuai batas MVP
+- [ ] Tidak menganggap UUID sebagai autentikasi
+14. Testing dan Integrasi
+- [x] Unit tests State Model
+- [~] Unit tests Network Layer
+  - [x] Test protocol framing
+  - [x] Test TCP listener
+  - [x] Test UDP discovery
+  - [ ] Test timeout dan error edge cases
+- [ ] Unit tests File Integrity dan Chunk Reader
+- [ ] Unit tests Storage
+- [ ] Unit tests .part Writer
+- [ ] Unit tests Sender Engine
+- [ ] Unit tests Receiver Engine
+- [ ] Integration tests
+  - [ ] OFFER → ACCEPT → transfer → COMPLETE
+  - [ ] Transfer beberapa file
+  - [ ] Pause dan Resume
+  - [ ] Retry dan Skip
+  - [ ] Cancel Session
+  - [ ] Resume setelah restart
+  - [ ] SHA-256 mismatch
+  - [ ] Chunk duplikat akibat ACK hilang
+  - [ ] Recovery .part dan checkpoint
+- [ ] LAN testing
+  - [ ] Windows ke Windows
+  - [ ] Windows ke Linux
+  - [ ] Ethernet
+  - [ ] Wi-Fi
+  - [ ] Firewall dan port availability
+- [ ] Pengujian file kecil, besar, dan kosong
+- [ ] Pengujian kondisi disk penuh
+- [ ] Pengujian aplikasi berhenti/crash ketika transfer berlangsung
+15. Dokumentasi dan Finalisasi
+- [ ] Update dokumentasi arsitektur dan struktur file
+- [ ] Dokumentasi instalasi dan penggunaan
+- [ ] Dokumentasi protokol komunikasi
+- [ ] Dokumentasi topologi jaringan
+- [ ] Dokumentasi konfigurasi IP dan port
+- [ ] Dokumentasi alur transfer
+- [ ] Dokumentasi hasil pengujian
+- [ ] Persiapan demonstrasi aplikasi
+- [ ] Verifikasi seluruh requirement tugas Jaringan Komputer

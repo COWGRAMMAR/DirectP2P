@@ -1,0 +1,63 @@
+# Struktur File
+
+Sumber kebenaran struktur repo. Perbarui file ini pada perubahan yang sama saat menambah, menghapus, atau memindahkan file.
+
+## Root
+
+```text
+AGENTS.md
+README.md
+commit-message.txt
+environment.yml
+requirements.txt
+build.bat
+setup.ps1 / setup.bat / setup.sh
+launch.ps1 / launch.bat / launch.sh
+.agents/skills/        skill proyek
+docs/                  dokumen desain dan setup
+issues/                catatan issue
+plans/                 rencana implementasi
+tests/                 unittest
+```
+
+## src/
+
+```text
+src/
+|-- __init__.py
+|-- file_integrity.py  SHA-256 streaming, source fingerprint/validation, chunk reader
+|-- main.py            entry point, discovery + listener
+|-- network/
+|   |-- __init__.py
+|   |-- protocol.py    framing TCP: length prefix + JSON header + payload
+|   |-- listener.py    TCP listener port 38471
+|   `-- discovery.py   UDP discovery port 38470
+|-- storage/
+|   |-- __init__.py    export publik storage
+|   |-- errors.py      exception hierarchy storage
+|   |-- models.py      dataclass record storage
+|   `-- store.py       schema SQLite, pragma, transaksi, Storage API
+`-- transfer/
+    |-- __init__.py
+    `-- state.py       model lifecycle sesi/file, transisi dan guard (pure)
+```
+
+## tests/
+
+```text
+tests/
+|-- __init__.py
+|-- test_discovery.py
+|-- test_file_integrity.py
+|-- test_listener.py
+|-- test_main.py
+|-- test_protocol.py
+|-- test_state.py
+`-- test_storage.py
+```
+
+## Aturan penempatan file transfer
+
+- File di dalam `src/transfer/` yang menjadi dependency modul lain di luar `transfer`, atau membuka sistem internal transfer ke luar, diletakkan langsung di `src/`.
+- File internal transfer yang tidak dipakai modul lain tetap di `src/transfer/`.
+- `src/network/protocol.py` adalah pemilik framing TCP. `src/transfer/` mengimpor dari sana, bukan menyalin.
