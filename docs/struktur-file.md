@@ -25,8 +25,10 @@ tests/                 unittest
 ```text
 src/
 |-- __init__.py
+|-- app.py             Application Layer: lifecycle, klaim sesi, event, incoming/outgoing
+|-- cli.py             CLI teks sementara lewat Application API
 |-- file_integrity.py  SHA-256 streaming, source fingerprint/validation, chunk reader
-|-- main.py            entry point, discovery + listener
+|-- main.py            bootstrap Application dan CLI
 |-- network/
 |   |-- __init__.py
 |   |-- protocol.py    framing TCP: length prefix + JSON header + payload
@@ -39,6 +41,9 @@ src/
 |   `-- store.py       schema SQLite, pragma, transaksi, Storage API
 `-- transfer/
     |-- __init__.py
+    |-- part_file.py   penulis .part: durability chunk dan recovery checkpoint
+    |-- receiver.py    mesin penerima: OFFER, CHUNK/ACK, verifikasi, finalisasi
+    |-- sender.py      mesin pengirim: OFFER/ACCEPT, CHUNK Stop-and-Wait, COMPLETE
     `-- state.py       model lifecycle sesi/file, transisi dan guard (pure)
 ```
 
@@ -47,11 +52,16 @@ src/
 ```text
 tests/
 |-- __init__.py
+|-- test_app.py
+|-- test_application_integration.py
 |-- test_discovery.py
 |-- test_file_integrity.py
 |-- test_listener.py
 |-- test_main.py
+|-- test_part_file.py
 |-- test_protocol.py
+|-- test_receiver.py
+|-- test_sender.py
 |-- test_state.py
 `-- test_storage.py
 ```

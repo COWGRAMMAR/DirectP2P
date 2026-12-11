@@ -67,7 +67,7 @@ PowerShell blocks script activation: run `Set-ExecutionPolicy -Scope Process -Ex
 
 `conda` is not found inside a plain `sh`: conda may not be initialized in non-interactive shells. Use the Windows setup script, or source the conda hook from `conda info --base` first.
 
-`src/main.py` is still empty, so a successful launch currently exits without output. That is expected until implementation lands.
+`src/main.py` bootstraps `Application`, starts discovery plus the TCP listener, and runs the text CLI; `Ctrl+C` or `quit` shuts it down.
 
 ## Spec
 

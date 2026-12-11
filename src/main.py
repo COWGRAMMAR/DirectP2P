@@ -1,45 +1,40 @@
 import os
-import threading
-import uuid
+from pathlib import Path
 
-from src.network.discovery import DiscoveryService
-from src.network.listener import PortUnavailable, TcpListener, TCP_PORT
+from src.app import Application
+from src.cli import run_cli
+from src.network.listener import PortUnavailable, TCP_PORT
 
 
-def build_services(device_id=None, device_name=None, tcp_port=TCP_PORT):
-    # shortcut: identity is not persisted yet, storage work will replace this
-    device_id = device_id or os.environ.get("DIRECTP2P_DEVICE_ID") or str(uuid.uuid4())
-    device_name = (
-        device_name
-        or os.environ.get("DIRECTP2P_DEVICE_NAME")
-        or os.environ.get("COMPUTERNAME", "DirectP2P")
+def default_db_path():
+    override = os.environ.get("DIRECTP2P_DB")
+    if override:
+        return override
+    return Path(__file__).resolve().parent.parent / "data" / "history.db"
+
+
+def create_application(db_path=None, *, receive_dir=None, tcp_port=TCP_PORT, discovery=None):
+    return Application(
+        db_path or default_db_path(),
+        receive_dir=receive_dir,
+        tcp_port=tcp_port,
+        discovery=discovery,
     )
-    discovery = DiscoveryService(device_id, device_name, tcp_port)
-    # shortcut: no approval UI yet, offers are closed until UI lands
-    listener = TcpListener(
-        port=tcp_port,
-        on_offer=lambda header, conn: conn.close(),
-    )
-    return discovery, listener
 
 
 def main():
-    discovery, listener = build_services()
+    app = create_application()
     try:
-        listener.start()
+        app.start()
     except PortUnavailable as exc:
         print(exc)
         return 1
-    discovery.start()
-    print("DirectP2P running. Press Ctrl+C to stop.")
     try:
-        threading.Event().wait()
-    except KeyboardInterrupt:
-        pass
+        run_cli(app)
     finally:
-        listener.stop()
-        discovery.stop()
+        app.shutdown()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
