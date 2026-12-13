@@ -45,13 +45,7 @@ DirectP2P adalah aplikasi transfer file peer-to-peer melalui jaringan LAN yang d
 
 ## 📥 Unduhan
 
-Berkas executable Windows diterbitkan sebagai aset rilis. Verifikasi checksum sebelum menjalankan:
-
-```bash
-sha256sum -c SHA256SUMS
-```
-
-Harapkan: `DirectP2P.exe: OK`
+Berkas executable Windows belum diterbitkan sebagai aset rilis. Bangun sendiri dengan `.\build.bat` dari akar repositori, atau gunakan aplikasi langsung dari sumber dengan `python -m src.main`.
 
 ## 🚀 Mulai Cepat
 
