@@ -7,7 +7,8 @@ from src.app import ApplicationError
 
 HELP = (
     "commands: devices | send <peer-index> <path> [path...] | accept | reject | "
-    "pending | status | history [n] | help | quit"
+    "cancel | retry | skip | resume <transfer-id> [file-id] | pending | status | "
+    "history [n] | help | quit"
 )
 
 
@@ -117,7 +118,7 @@ def _cmd_history(app, args, write):
     for record in records:
         write(
             "{} direction={} status={} size={} peer={}".format(
-                record.name,
+                record.name or record.transfer_id,
                 record.direction,
                 record.status,
                 record.size_bytes,
@@ -166,6 +167,27 @@ def run_cli(app, *, stdin=sys.stdin, stdout=sys.stdout):
                 write("accepted" if app.accept_transfer() else "no pending offer")
             elif command == "reject":
                 write("rejected" if app.reject_transfer() else "no pending offer")
+            elif command == "cancel":
+                write(
+                    "cancelled"
+                    if app.cancel_transfer()
+                    else "no active incoming transfer"
+                )
+            elif command == "retry":
+                write("retry requested" if app.retry_file() else "no failed file")
+            elif command == "skip":
+                write("skip requested" if app.skip_file() else "no failed file")
+            elif command == "resume":
+                if not args:
+                    write("usage: resume <transfer-id> [file-id]")
+                else:
+                    file_id = args[1] if len(args) > 1 else None
+                    resumed = app.resume_transfer(args[0], file_id)
+                    write(
+                        "resuming"
+                        if resumed
+                        else "incoming session resumes when the sender reconnects"
+                    )
             elif command == "pending":
                 _cmd_pending(app, write)
             elif command == "status":

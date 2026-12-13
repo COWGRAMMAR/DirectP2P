@@ -67,10 +67,11 @@ def _retry(conditions):
         conditions.get(name)
         for name in ("source_valid", "checkpoint_valid", "resume_negotiated")
     )
-    # A SHA-256 mismatch leaves no trustworthy partial data to resume from.
-    return ready and (
-        not conditions.get("sha256_mismatch") or conditions.get("offset") == 0
-    )
+    # Resume from a non-zero offset only when the hash is known to still match;
+    # a missing flag means unverified, and a mismatch means the partial data is bad.
+    if conditions.get("offset") != 0 and conditions.get("sha256_mismatch") is not False:
+        return False
+    return ready
 
 
 _SESSION_TRANSITIONS = {
@@ -81,6 +82,14 @@ _SESSION_TRANSITIONS = {
     (SessionState.AwaitingApproval, SessionEvent.Reject): (SessionState.Rejected, None),
     (SessionState.AwaitingApproval, SessionEvent.Cancel): (
         SessionState.Cancelled,
+        None,
+    ),
+    (SessionState.AwaitingApproval, SessionEvent.Interrupt): (
+        SessionState.Interrupted,
+        None,
+    ),
+    (SessionState.AwaitingApproval, SessionEvent.FileFailed): (
+        SessionState.Failed,
         None,
     ),
     (SessionState.Transferring, SessionEvent.Pause): (SessionState.Paused, None),
@@ -122,6 +131,7 @@ _FILE_TRANSITIONS = {
     ),
     (FileState.Pending, FileEvent.Skip): (FileState.Skipped, None),
     (FileState.Pending, FileEvent.Cancel): (FileState.Cancelled, None),
+    (FileState.Pending, FileEvent.Interrupt): (FileState.Interrupted, None),
     (FileState.Transferring, FileEvent.Pause): (
         FileState.Paused,
         _require("chunk_finished", "pause_confirmed"),
@@ -174,3 +184,22 @@ def file_transition(state, event, **conditions):
     if not isinstance(state, FileState) or not isinstance(event, FileEvent):
         raise StateTransitionError("unknown file state or event")
     return _transition(_FILE_TRANSITIONS, state, event, conditions)
+
+
+def _reachable(table, current, target):
+    return any(
+        state == current and next_state == target
+        for (state, _event), (next_state, _guard) in table.items()
+    )
+
+
+def session_transition_allowed(current, target):
+    if not isinstance(current, SessionState) or not isinstance(target, SessionState):
+        return False
+    return _reachable(_SESSION_TRANSITIONS, current, target)
+
+
+def file_transition_allowed(current, target):
+    if not isinstance(current, FileState) or not isinstance(target, FileState):
+        return False
+    return _reachable(_FILE_TRANSITIONS, current, target)

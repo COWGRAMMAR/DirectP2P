@@ -26,6 +26,8 @@ Every header carries `protocol_version` as integer `1` and `type` as a known str
 | `RESUME` | `sender_device_id`, `receiver_device_id`, `transfer_id`, `file_id`, `receiver_offset`, `expected_sha256` |
 | `RESUME_ACCEPT` | `transfer_id`, `file_id`, `offset` |
 | `RESUME_REJECT` | `transfer_id`, `file_id`, `reason` |
+| `FILE_FAILED` | `transfer_id`, `file_id`, `reason` |
+| `SKIP` | `transfer_id`, `file_id` |
 | `CANCEL` | `transfer_id` |
 | `COMPLETE` | `transfer_id`, `file_id` |
 | `COMPLETE_ACK` | `transfer_id`, `file_id` |
@@ -35,6 +37,16 @@ Every header carries `protocol_version` as integer `1` and `type` as a known str
 `offset` and `receiver_offset` are non-negative byte integers. `payload_size` is a byte integer from 0 to 1 MiB and must equal the payload length.
 
 `RESUME_REJECT` reason is one of `SOURCE_MISSING`, `SOURCE_CHANGED`, `SESSION_MISMATCH`.
+
+`FILE_FAILED` reason is one of `HASH_MISMATCH`, `SOURCE_INVALID`, `FILE_ERROR`.
+
+## Version and message-type compatibility
+
+`protocol_version` stays `1` when message types are added. The spec fixes the value at 1: there is no version negotiation and no backward compatibility. A new message type is a wire-contract change that only works between identical builds. An older peer rejects `FILE_FAILED` or `SKIP` in `validate` and closes the connection.
+
+`RESUME`, `RESUME_ACCEPT`, and `RESUME_REJECT` are also used for an in-session retry after a file fails, not only for cross-restart resume. `RESUME_TIMEOUT` is 20 seconds, defined once in `src/network/protocol.py` and imported by both engines.
+
+`CANCEL` is sent by the receiver only. The sender never initiates it; it receives and processes it while waiting for an `ACK`, a `COMPLETE_ACK`, or a file decision.
 
 ## Rules for other engineers
 

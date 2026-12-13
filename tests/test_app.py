@@ -6,6 +6,8 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 from src.app import (
     Application,
@@ -16,8 +18,10 @@ from src.app import (
 )
 from src.network.listener import PortUnavailable
 from src.network.protocol import PROTOCOL_VERSION, recv_message, send_message
-from src.storage import open_storage
-from src.transfer.state import SessionState
+from src.storage import Storage, StorageError, open_storage
+from src.storage.models import TransferFileRecord, TransferRecord
+from src.transfer import sender
+from src.transfer.state import FileState, SessionState
 
 
 def free_port():
@@ -126,11 +130,64 @@ class ApplicationTestCase(unittest.TestCase):
             "last_seen": 0,
         }
 
-    def _client_send_offer(self, port, offer, results):
+    def _seed_transfer(
+        self,
+        *,
+        session_state,
+        direction="outgoing",
+        local_device_id=None,
+        peer_device_id=None,
+        file_count=1,
+        part_path=None,
+    ):
+        storage = open_storage(self.db_path)
+        try:
+            local = local_device_id or storage.initialize_device_id()
+            peer = peer_device_id or str(uuid.uuid4())
+            transfer_id = str(uuid.uuid4())
+            storage.create_transfer_session(
+                TransferRecord(
+                    transfer_id=transfer_id,
+                    local_device_id=local,
+                    peer_device_id=peer,
+                    peer_device_name="peer",
+                    direction=direction,
+                    session_state=session_state,
+                    created_at_ns=1,
+                    updated_at_ns=1,
+                )
+            )
+            records = [
+                TransferFileRecord(
+                    file_id=str(uuid.uuid4()),
+                    transfer_id=transfer_id,
+                    file_index=index,
+                    original_name="file-{}.bin".format(index),
+                    final_name=None,
+                    size_bytes=100,
+                    sha256_expected="a" * 64,
+                    sha256_verified=None,
+                    file_state=FileState.Pending,
+                    offset_bytes=0,
+                    mtime_ns=None,
+                    source_path="/src/file-{}.bin".format(index),
+                    destination_path=None,
+                    part_path=part_path,
+                    created_at_ns=1,
+                    updated_at_ns=1,
+                )
+                for index in range(file_count)
+            ]
+            stored = storage.add_transfer_files(transfer_id, records)
+        finally:
+            storage.close()
+        return transfer_id, local, peer, stored
+
+    def _client_send_offer(self, port, offer, results, timeout=5):
         conn = None
         try:
-            conn = socket.create_connection(("127.0.0.1", port), timeout=5)
-            conn.settimeout(5)
+            conn = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+            conn.settimeout(timeout)
             send_message(conn, offer)
             header, _ = recv_message(conn)
             results["response"] = header
@@ -196,6 +253,64 @@ class ApplicationTestCase(unittest.TestCase):
         finally:
             if conn is not None:
                 conn.close()
+
+    def _blocking_peer(self, *, ack_files=0):
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        self.addCleanup(server.close)
+        peer_id = str(uuid.uuid4())
+        self._add_peer(peer_id, server.getsockname()[1])
+        release = threading.Event()
+        results = {}
+
+        def serve():
+            conn, _ = server.accept()
+            conn.settimeout(5)
+            try:
+                header, _ = recv_message(conn)
+                transfer_id = header["transfer_id"]
+                results["transfer_id"] = transfer_id
+                send_message(
+                    conn,
+                    {
+                        "type": "ACCEPT",
+                        "protocol_version": PROTOCOL_VERSION,
+                        "transfer_id": transfer_id,
+                    },
+                )
+                remaining = ack_files
+                while remaining > 0:
+                    message, _payload = recv_message(conn)
+                    if message["type"] == "CHUNK":
+                        send_message(
+                            conn,
+                            {
+                                "type": "ACK",
+                                "protocol_version": PROTOCOL_VERSION,
+                                "transfer_id": transfer_id,
+                                "file_id": message["file_id"],
+                                "offset": message["offset"],
+                            },
+                        )
+                    elif message["type"] == "COMPLETE":
+                        send_message(
+                            conn,
+                            {
+                                "type": "COMPLETE_ACK",
+                                "protocol_version": PROTOCOL_VERSION,
+                                "transfer_id": transfer_id,
+                                "file_id": message["file_id"],
+                            },
+                        )
+                        remaining -= 1
+                release.wait(10)
+            finally:
+                conn.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        return peer_id, results, release, thread
 
     # Stage 1
 
@@ -288,9 +403,7 @@ class ApplicationTestCase(unittest.TestCase):
         data = b"hello world"
         transfer_id = str(uuid.uuid4())
         entry = file_entry("hello.txt", data)
-        offer = make_offer(
-            transfer_id, str(uuid.uuid4()), receiver_id, [entry]
-        )
+        offer = make_offer(transfer_id, str(uuid.uuid4()), receiver_id, [entry])
         results = {}
         client = threading.Thread(
             target=self._client_transfer,
@@ -346,6 +459,39 @@ class ApplicationTestCase(unittest.TestCase):
         self.assertFalse((self.receive_dir / transfer_id).exists())
         self.assertTrue(wait_until(lambda: not self.app.is_busy()))
 
+    def test_incoming_rejected_recorded(self):
+        self.app.start()
+        receiver_id = self._device_id()
+        sender_id = str(uuid.uuid4())
+        self._add_peer(sender_id, self.port, name="Sender Name")
+        events = self._events()
+        transfer_id = str(uuid.uuid4())
+        entry = file_entry("nope.txt", b"data")
+        offer = make_offer(transfer_id, sender_id, receiver_id, [entry])
+        results = {}
+        client = threading.Thread(
+            target=self._client_send_offer,
+            args=(self.port, offer, results),
+            daemon=True,
+        )
+        client.start()
+        self.assertTrue(
+            wait_until(lambda: any(e.kind == "offer_received" for e in events))
+        )
+        self.assertTrue(self.app.reject_transfer())
+        client.join(5)
+        self.assertEqual(results.get("response", {}).get("reason"), "REJECTED")
+        self.assertFalse((self.receive_dir / transfer_id).exists())
+
+        storage = open_storage(self.db_path)
+        try:
+            detail = storage.get_transfer_session(transfer_id)
+        finally:
+            storage.close()
+        self.assertEqual(detail.transfer.session_state, SessionState.Rejected)
+        self.assertEqual(detail.transfer.peer_device_name, "Sender Name")
+        self.assertTrue(all(f.file_state == FileState.Pending for f in detail.files))
+
     def test_approval_timeout_rejects(self):
         self.app.APPROVAL_TIMEOUT = 0.2
         self.app.start()
@@ -366,6 +512,37 @@ class ApplicationTestCase(unittest.TestCase):
         self.assertEqual(response.get("type"), "REJECT")
         self.assertEqual(response.get("reason"), "REJECTED")
         self.assertTrue(wait_until(lambda: not self.app.is_busy()))
+
+    def test_approval_timeout_below_offer_timeout(self):
+        self.assertLess(Application.APPROVAL_TIMEOUT, sender.OFFER_TIMEOUT)
+
+    def test_offer_timeout_after_slow_approval_sends_reject(self):
+        self.app.start()
+        receiver_id = self._device_id()
+        events = self._events()
+        transfer_id = str(uuid.uuid4())
+        entry = file_entry("slow.txt", b"data")
+        offer = make_offer(transfer_id, str(uuid.uuid4()), receiver_id, [entry])
+        results = {}
+        with (
+            mock.patch.object(Application, "APPROVAL_TIMEOUT", 0.2),
+            mock.patch("src.transfer.sender.OFFER_TIMEOUT", 1.0),
+        ):
+            client = threading.Thread(
+                target=self._client_send_offer,
+                args=(self.port, offer, results, sender.OFFER_TIMEOUT),
+                daemon=True,
+            )
+            client.start()
+            self.assertTrue(
+                wait_until(lambda: any(e.kind == "offer_received" for e in events))
+            )
+            # Approval lands after APPROVAL_TIMEOUT but well before OFFER_TIMEOUT.
+            time.sleep(0.35)
+            self.app.accept_transfer()
+            client.join(5)
+        self.assertNotIn("error", results)
+        self.assertEqual(results.get("response", {}).get("type"), "REJECT")
 
     def test_busy_while_offer_pending(self):
         self.app.start()
@@ -459,7 +636,9 @@ class ApplicationTestCase(unittest.TestCase):
         self.assertEqual(good_results.get("accept", {}).get("type"), "ACCEPT")
         destination = self.receive_dir / good_id / "good.txt"
         self.assertTrue(
-            wait_until(lambda: destination.exists() and destination.read_bytes() == data)
+            wait_until(
+                lambda: destination.exists() and destination.read_bytes() == data
+            )
         )
         self.assertTrue(wait_until(lambda: not self.app.is_busy()))
 
@@ -513,7 +692,10 @@ class ApplicationTestCase(unittest.TestCase):
         path.write_bytes(b"data")
 
         offer = make_offer(
-            str(uuid.uuid4()), str(uuid.uuid4()), receiver_id, [file_entry("a.txt", b"a")]
+            str(uuid.uuid4()),
+            str(uuid.uuid4()),
+            receiver_id,
+            [file_entry("a.txt", b"a")],
         )
         results = {}
         client = threading.Thread(
@@ -620,6 +802,65 @@ class ApplicationTestCase(unittest.TestCase):
             storage.close()
         self.assertEqual(detail.transfer.session_state, SessionState.Completed)
 
+    def test_transfer_id_available_at_start(self):
+        peer_id, results, release, thread = self._blocking_peer()
+        self.app.start()
+        path = Path(self._tmp.name) / "start.bin"
+        path.write_bytes(b"payload")
+        try:
+            self.app.send_files(peer_id, [str(path)])
+            self.assertTrue(wait_until(lambda: "transfer_id" in results))
+            status = self.app.get_transfer_status()
+            self.assertTrue(status["busy"])
+            self.assertEqual(status["transfer_id"], results["transfer_id"])
+        finally:
+            release.set()
+            thread.join(5)
+        self.assertTrue(wait_until(lambda: not self.app.is_busy()))
+
+    def test_outgoing_progress_visible_during_send(self):
+        peer_id, results, release, thread = self._blocking_peer(ack_files=1)
+        self.app.start()
+        root = Path(self._tmp.name)
+        first = root / "first.bin"
+        first.write_bytes(b"aaaa")
+        second = root / "second.bin"
+        second.write_bytes(b"bbbb")
+
+        def first_offset():
+            status = self.app.get_transfer_status()
+            session = status.get("session") or {}
+            files = session.get("files") or []
+            return files[0]["offset_bytes"] if files else 0
+
+        try:
+            self.app.send_files(peer_id, [str(first), str(second)])
+            self.assertTrue(wait_until(lambda: first_offset() == 4))
+            status = self.app.get_transfer_status()
+            self.assertTrue(status["busy"])
+            self.assertEqual(status["transfer_id"], results["transfer_id"])
+            offsets = [f["offset_bytes"] for f in status["session"]["files"]]
+            self.assertEqual(offsets, [4, 0])
+        finally:
+            release.set()
+            thread.join(5)
+        self.assertTrue(wait_until(lambda: not self.app.is_busy()))
+
+    def test_new_session_clears_last_error(self):
+        peer_id, results, release, thread = self._blocking_peer()
+        self.app.start()
+        with self.app._lock:
+            self.app._last_error = "stale error"
+        path = Path(self._tmp.name) / "clear.bin"
+        path.write_bytes(b"payload")
+        try:
+            self.app.send_files(peer_id, [str(path)])
+            self.assertIsNone(self.app.get_transfer_status()["last_error"])
+        finally:
+            release.set()
+            thread.join(5)
+        self.assertTrue(wait_until(lambda: not self.app.is_busy()))
+
     def test_outgoing_sender_failure_keeps_app_alive(self):
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server.bind(("127.0.0.1", 0))
@@ -657,8 +898,7 @@ class ApplicationTestCase(unittest.TestCase):
         self.assertTrue(
             wait_until(
                 lambda: any(
-                    e.kind == "transfer_finished" and e.data["error"]
-                    for e in events
+                    e.kind == "transfer_finished" and e.data["error"] for e in events
                 )
             )
         )
@@ -769,13 +1009,289 @@ class ApplicationTestCase(unittest.TestCase):
         self.assertTrue(
             wait_until(
                 lambda: any(
-                    e.kind == "transfer_finished" and e.data["error"]
-                    for e in events
+                    e.kind == "transfer_finished" and e.data["error"] for e in events
                 )
             )
         )
         fail_thread.join(5)
         self.assertIsNone(self.app.get_transfer_status()["transfer_id"])
+
+    def test_storage_error_is_reported(self):
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        self.addCleanup(server.close)
+        peer_id = str(uuid.uuid4())
+        self._add_peer(peer_id, server.getsockname()[1])
+        self.app.start()
+        events = self._events()
+        path = Path(self._tmp.name) / "interrupt.txt"
+        path.write_bytes(b"payload")
+
+        def serve():
+            conn, _ = server.accept()
+            conn.settimeout(5)
+            try:
+                header, _ = recv_message(conn)
+                send_message(
+                    conn,
+                    {
+                        "type": "ACCEPT",
+                        "protocol_version": PROTOCOL_VERSION,
+                        "transfer_id": header["transfer_id"],
+                    },
+                )
+            finally:
+                conn.close()
+
+        server_thread = threading.Thread(target=serve, daemon=True)
+        server_thread.start()
+
+        original = Storage.update_session_state
+
+        def flaky(storage, transfer_id, new_state, **kwargs):
+            if new_state is SessionState.Interrupted:
+                raise StorageError("session state write failed")
+            return original(storage, transfer_id, new_state, **kwargs)
+
+        with mock.patch.object(Storage, "update_session_state", flaky):
+            self.app.send_files(peer_id, [str(path)])
+            self.assertTrue(
+                wait_until(
+                    lambda: any(
+                        e.kind == "transfer_finished" and e.data["error"]
+                        for e in events
+                    )
+                )
+            )
+        server_thread.join(5)
+
+        status = self.app.get_transfer_status()
+        self.assertIn("StorageError", status["last_error"])
+        self.assertIn("session state write failed", status["last_error"])
+        self.assertIsNone(status["session"])
+        finished = [e for e in events if e.kind == "transfer_finished"]
+        self.assertIsNotNone(finished[-1].data["error"])
+
+    # Stage 4: lifecycle controls
+
+    def _make_control(self):
+        control = {
+            "cancel_event": threading.Event(),
+            "decision": {"event": threading.Event(), "value": None},
+        }
+        self.app._control = control
+        return control
+
+    def test_cancel_incoming_sets_cancel_event(self):
+        control = self._make_control()
+        self.app._active_direction = "incoming"
+        self.assertTrue(self.app.cancel_transfer())
+        self.assertTrue(control["cancel_event"].is_set())
+
+    def test_cancel_outgoing_returns_false(self):
+        control = self._make_control()
+        self.app._active_direction = "outgoing"
+        self.assertFalse(self.app.cancel_transfer())
+        self.assertFalse(control["cancel_event"].is_set())
+
+    def test_cancel_without_active_transfer_returns_false(self):
+        self.assertFalse(self.app.cancel_transfer())
+
+    def test_cancel_pending_offer_rejects(self):
+        self.app.start()
+        receiver_id = self._device_id()
+        events = self._events()
+        transfer_id = str(uuid.uuid4())
+        entry = file_entry("nope.txt", b"data")
+        offer = make_offer(transfer_id, str(uuid.uuid4()), receiver_id, [entry])
+        results = {}
+        client = threading.Thread(
+            target=self._client_send_offer,
+            args=(self.port, offer, results),
+            daemon=True,
+        )
+        client.start()
+        self.assertTrue(
+            wait_until(lambda: any(e.kind == "offer_received" for e in events))
+        )
+        self.assertTrue(self.app.cancel_transfer())
+        client.join(5)
+        response = results.get("response", {})
+        self.assertEqual(response.get("type"), "REJECT")
+        self.assertEqual(response.get("reason"), "REJECTED")
+        self.assertTrue(wait_until(lambda: not self.app.is_busy()))
+
+    def _exercise_decision_requires_failed_file(self, method_name, expected):
+        self.app.start()
+        control = self._make_control()
+        self.app._active_direction = "incoming"
+        self.app._active_transfer_id = str(uuid.uuid4())
+        detail = SimpleNamespace(
+            files=[SimpleNamespace(file_state=FileState.Transferring)]
+        )
+        method = getattr(self.app, method_name)
+        fake = mock.MagicMock()
+        fake.get_transfer_session.return_value = detail
+        with mock.patch("src.app.open_storage", return_value=fake):
+            self.assertFalse(method())
+            self.assertIsNone(control["decision"]["value"])
+            detail.files[0].file_state = FileState.Failed
+            self.assertTrue(method())
+        self.assertEqual(control["decision"]["value"], expected)
+        self.assertTrue(control["decision"]["event"].is_set())
+
+    def test_retry_requires_failed_file(self):
+        self._exercise_decision_requires_failed_file("retry_file", "retry")
+
+    def test_skip_requires_failed_file(self):
+        self._exercise_decision_requires_failed_file("skip_file", "skip")
+
+    def _run_in_other_thread(self, func):
+        box = {}
+
+        def target():
+            try:
+                box["result"] = func()
+            except Exception as exc:
+                box["error"] = exc
+
+        thread = threading.Thread(target=target)
+        thread.start()
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        if "error" in box:
+            raise box["error"]
+        return box["result"]
+
+    def test_get_transfer_status_from_other_thread(self):
+        self.app.start()
+        transfer_id, _, _, _ = self._seed_transfer(
+            session_state=SessionState.Transferring
+        )
+        with self.app._lock:
+            self.app._active_transfer_id = transfer_id
+        status = self._run_in_other_thread(self.app.get_transfer_status)
+        self.assertEqual(status["transfer_id"], transfer_id)
+        self.assertEqual(status["session"]["transfer_id"], transfer_id)
+
+    def test_get_transfer_history_from_other_thread(self):
+        self.app.start()
+        self.assertIsInstance(
+            self._run_in_other_thread(self.app.get_transfer_history), list
+        )
+
+    def test_get_resumable_sessions_from_other_thread(self):
+        self.app.start()
+        self._seed_transfer(session_state=SessionState.Paused)
+        sessions = self._run_in_other_thread(self.app.get_resumable_sessions)
+        self.assertIsInstance(sessions, list)
+
+    # Stage 5: resume dan rekonsiliasi startup
+
+    def test_get_resumable_sessions_empty_before_start(self):
+        self._seed_transfer(session_state=SessionState.Paused)
+        self.assertEqual(self.app.get_resumable_sessions(), [])
+
+    def test_get_resumable_sessions_filters_local_device(self):
+        storage = open_storage(self.db_path)
+        try:
+            local = storage.initialize_device_id()
+        finally:
+            storage.close()
+        local_id, _, _, _ = self._seed_transfer(
+            session_state=SessionState.Paused, local_device_id=local
+        )
+        other_id, _, _, _ = self._seed_transfer(
+            session_state=SessionState.Interrupted, local_device_id=str(uuid.uuid4())
+        )
+        self.app.start()
+        ids = [s["transfer_id"] for s in self.app.get_resumable_sessions()]
+        self.assertIn(local_id, ids)
+        self.assertNotIn(other_id, ids)
+
+    def test_start_marks_stale_transferring_as_interrupted(self):
+        part = Path(self._tmp.name) / "stale.part"
+        part.write_bytes(b"abc")
+        transfer_id, _, _, files = self._seed_transfer(
+            session_state=SessionState.Transferring,
+            file_count=2,
+            part_path=str(part),
+        )
+        storage = open_storage(self.db_path)
+        try:
+            storage.update_file_state(
+                files[0].file_id, FileState.Transferring, updated_at_ns=2
+            )
+            storage.update_file_checkpoint(
+                files[0].file_id, new_offset_bytes=3, updated_at_ns=3
+            )
+            storage.update_file_state(
+                files[1].file_id, FileState.Transferring, updated_at_ns=2
+            )
+            storage.update_file_checkpoint(
+                files[1].file_id, new_offset_bytes=3, updated_at_ns=3
+            )
+            storage.update_file_state(
+                files[1].file_id, FileState.Verifying, updated_at_ns=4
+            )
+        finally:
+            storage.close()
+
+        self.app.start()
+
+        storage = open_storage(self.db_path)
+        try:
+            detail = storage.get_transfer_session(transfer_id)
+        finally:
+            storage.close()
+        self.assertEqual(detail.transfer.session_state, SessionState.Interrupted)
+        self.assertEqual(detail.files[0].file_state, FileState.Interrupted)
+        self.assertEqual(detail.files[0].offset_bytes, 3)
+        self.assertEqual(detail.files[1].file_state, FileState.Verifying)
+        self.assertEqual(detail.files[1].offset_bytes, 3)
+        self.assertEqual(part.read_bytes(), b"abc")
+
+    def test_resume_transfer_incoming_returns_false(self):
+        transfer_id, _, peer, _ = self._seed_transfer(
+            session_state=SessionState.Interrupted, direction="incoming"
+        )
+        self._add_peer(peer, 5005)
+        self.app.start()
+        self.assertFalse(self.app.resume_transfer(transfer_id))
+        self.assertFalse(self.app.is_busy())
+
+    def test_resume_transfer_unknown_transfer_raises(self):
+        self.app.start()
+        with self.assertRaises(ApplicationError):
+            self.app.resume_transfer(str(uuid.uuid4()))
+
+    def test_resume_transfer_peer_unavailable(self):
+        transfer_id, _, _, _ = self._seed_transfer(
+            session_state=SessionState.Interrupted
+        )
+        self.app.start()
+        with self.assertRaises(PeerUnavailableError):
+            self.app.resume_transfer(transfer_id)
+
+    def test_resume_transfer_single_file_requires_others_finished(self):
+        transfer_id, _, peer, files = self._seed_transfer(
+            session_state=SessionState.Interrupted, file_count=2
+        )
+        self._add_peer(peer, 5006)
+        self.app.start()
+        with self.assertRaises(ApplicationError):
+            self.app.resume_transfer(transfer_id, files[0].file_id)
+        self.assertFalse(self.app.is_busy())
+
+    def test_resume_transfer_rejects_non_resumable_state(self):
+        transfer_id, _, peer, _ = self._seed_transfer(
+            session_state=SessionState.Completed
+        )
+        self._add_peer(peer, 5007)
+        self.app.start()
+        with self.assertRaises(ApplicationError):
+            self.app.resume_transfer(transfer_id)
 
 
 if __name__ == "__main__":

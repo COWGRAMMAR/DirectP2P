@@ -68,3 +68,4 @@ class HistoryRecord:
     peer_device_name: str
     direction: str
     status: str
+    # file_id == "" marks a session-level row (e.g. a Rejected session).

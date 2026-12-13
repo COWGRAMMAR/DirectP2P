@@ -5,6 +5,7 @@ import uuid
 MAX_HEADER = 32 * 1024
 MAX_PAYLOAD = 1024 * 1024
 PROTOCOL_VERSION = 1
+RESUME_TIMEOUT = 20
 
 MESSAGE_TYPES = frozenset(
     {
@@ -18,6 +19,8 @@ MESSAGE_TYPES = frozenset(
         "RESUME",
         "RESUME_ACCEPT",
         "RESUME_REJECT",
+        "FILE_FAILED",
+        "SKIP",
         "CANCEL",
         "COMPLETE",
         "COMPLETE_ACK",
@@ -42,6 +45,8 @@ REQUIRED_FIELDS = {
     ),
     "RESUME_ACCEPT": ("transfer_id", "file_id", "offset"),
     "RESUME_REJECT": ("transfer_id", "file_id", "reason"),
+    "FILE_FAILED": ("transfer_id", "file_id", "reason"),
+    "SKIP": ("transfer_id", "file_id"),
     "CANCEL": ("transfer_id",),
     "COMPLETE": ("transfer_id", "file_id"),
     "COMPLETE_ACK": ("transfer_id", "file_id"),
@@ -50,6 +55,7 @@ REQUIRED_FIELDS = {
 UUID_FIELDS = ("transfer_id", "file_id", "sender_device_id", "receiver_device_id")
 OFFSET_FIELDS = ("offset", "receiver_offset")
 REJECT_REASONS = frozenset({"SOURCE_MISSING", "SOURCE_CHANGED", "SESSION_MISMATCH"})
+FILE_FAILED_REASONS = frozenset({"HASH_MISMATCH", "SOURCE_INVALID", "FILE_ERROR"})
 
 
 class ProtocolError(Exception):
@@ -119,6 +125,8 @@ def validate(header):
         raise ProtocolError("invalid reason")
     if kind == "RESUME_REJECT" and header["reason"] not in REJECT_REASONS:
         raise ProtocolError("unknown reason")
+    if kind == "FILE_FAILED" and header["reason"] not in FILE_FAILED_REASONS:
+        raise ProtocolError("unknown file_failed reason")
     if kind == "OFFER":
         _validate_files(header["files"])
 

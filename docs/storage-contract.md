@@ -1,6 +1,6 @@
 # Kontrak Storage DirectP2P
 
-> Status: Draf kontrak desain. Belum ada implementasi Storage di repository.
+> Status: Kontrak desain. Implementasi ada di `src/storage/`.
 > Tanggal: 2026-12-03
 
 ## 1. Ringkasan desain dan batas tanggung jawab
@@ -15,7 +15,7 @@ Dokumen ini mendefinisikan kontrak Storage untuk MVP DirectP2P. Kontrak ini menj
 |---|---|
 | Belum ada modul Storage di `src/`. | Pemeriksaan `docs/struktur-file.md` dan struktur `src/` |
 | Modul transfer yang ada hanya `src/transfer/state.py`; berisi model state dan guard transisi sesi/file. | `src/transfer/state.py` |
-| `device_id` dibuat saat runtime di `src/main.py` dengan `uuid.uuid4()` dan belum persisten. | `src/main.py` |
+| `device_id` persisten diinisialisasi lewat `Storage.initialize_device_id()` dan disimpan di database. | `src/storage/store.py` |
 | Validasi sumber file dan fingerprint lokal sudah ada di `src/file_integrity.py` (`SourceFingerprint`: `file_size`, `mtime_ns`, `sha256`). | `src/file_integrity.py` |
 | Framing TCP dan payload protokol didefinisikan di `src/network/protocol.py` dan `docs/PROTOCOL_CONTRACT.md`. | `docs/PROTOCOL_CONTRACT.md`, `src/network/protocol.py` |
 
@@ -168,6 +168,7 @@ Konvensi umum API:
 - Offset dan size divalidasi sebagai integer non-negative byte; boolean ditolak.
 - Operasi tulis yang memengaruhi konsistensi state/checkpoint berjalan dalam transaksi SQLite.
 - Error tidak boleh menyebabkan partial commit.
+- Pembacaan lintas thread membuka koneksi singkat per panggilan dan menutupnya di `finally`. Koneksi panjang hanya dipakai thread pemiliknya; `open_storage` tidak memakai `check_same_thread`.
 
 ### 3.2 Tipe data usulan
 
@@ -178,7 +179,7 @@ Nama tipe di bawah adalah usulan kontrak; implementasi dapat memakai `dataclass`
 | `TransferRecord` | `transfer_id`, `local_device_id`, `peer_device_id`, `peer_device_name`, `direction`, `session_state`, `created_at_ns`, `updated_at_ns`, `completed_at_ns`, `session_dir`, `last_error_code`, `last_error_message` | Representasi baris `transfers`. |
 | `TransferFileRecord` | `file_id`, `transfer_id`, `file_index`, `original_name`, `final_name`, `size_bytes`, `sha256_expected`, `sha256_verified`, `file_state`, `offset_bytes`, `mtime_ns`, `source_path`, `destination_path`, `part_path`, `created_at_ns`, `updated_at_ns`, `completed_at_ns`, `last_error_code`, `last_error_message` | Representasi baris `transfer_files`. |
 | `TransferSessionDetail` | `transfer: TransferRecord`, `files: list[TransferFileRecord]` | Detail sesi dan antrean file. |
-| `HistoryRecord` | `transfer_id`, `file_id`, `name`, `extension`, `size_bytes`, `transfer_time_ns`, `peer_device_name`, `direction`, `status` | Proyeksi riwayat; `status` mengikuti kategori riwayat MVP 12. |
+| `HistoryRecord` | `transfer_id`, `file_id`, `name`, `extension`, `size_bytes`, `transfer_time_ns`, `peer_device_name`, `direction`, `status` | Proyeksi riwayat; `status` mengikuti kategori riwayat MVP 12. `file_id=""` menandai baris level sesi, misalnya sesi `Rejected`; untuk baris itu `name=""` dan `size_bytes=0`. |
 | `CheckpointRecord` | `transfer_id`, `file_id`, `offset_bytes`, `file_state`, `updated_at_ns` | Hasil pembacaan checkpoint. |
 
 ### 3.3 Error/exception usulan
@@ -211,16 +212,18 @@ Rekomendasi: Transfer Engine memanggil `initialize_device_id()` saat startup seb
 |---|---|---|---|---:|---|
 | `create_transfer_session(record: TransferRecord) -> TransferRecord` | `record` berisi metadata sesi awal. | `TransferRecord` tersimpan. | `StorageValidationError`, `StorageConflictError`, `StorageTransactionError` | Ya | `transfer_id` unik; `session_state` valid; `direction` valid; `local_device_id` sama dengan device lokal atau divalidasi eksplisit; timestamp valid. |
 | `add_transfer_files(transfer_id: str, files: list[TransferFileRecord]) -> list[TransferFileRecord]` | `transfer_id`; daftar file. | Daftar file tersimpan. | `StorageValidationError`, `StorageNotFoundError`, `StorageConflictError`, `StorageTransactionError` | Ya | Sesi harus ada. `file_id` unik. `file_index` unik dalam sesi. `size_bytes >= 0`, `offset_bytes == 0` untuk file baru kecuali kasus restore khusus yang disetujui. `sha256_expected` valid. `file_state` awal biasanya `Pending`. |
+| `create_transfer_with_files(record: TransferRecord, files: list[TransferFileRecord]) -> TransferSessionDetail` | `record` sesi dan daftar file awal. | Detail sesi beserta file tersimpan. | `StorageValidationError`, `StorageConflictError`, `StorageTransactionError` | Ya, satu transaksi `BEGIN IMMEDIATE` | Validasi sama dengan `create_transfer_session` dan `add_transfer_files`. Baris sesi dan seluruh baris file di-commit bersama. Kegagalan validasi, duplikasi, atau commit me-rollback keduanya, sehingga tidak ada sesi tanpa file. |
 | `get_transfer_session(transfer_id: str) -> TransferSessionDetail` | `transfer_id`. | Detail sesi dan semua file urut `file_index`. | `StorageValidationError`, `StorageNotFoundError`, `StorageConsistencyError` | Baca | UUID valid. |
 | `get_transfer_file(file_id: str) -> TransferFileRecord` | `file_id`. | Metadata file. | `StorageValidationError`, `StorageNotFoundError`, `StorageConsistencyError` | Baca | UUID valid. |
 | `get_resumable_sessions(local_device_id: str | None = None) -> list[TransferSessionDetail]` | Opsional filter device lokal. | Daftar sesi yang masih dapat dipulihkan/ditindaklanjuti. | `StorageValidationError`, `StorageConsistencyError` | Baca | Default device lokal saat ini. Kriteria mencakup `session_state` `Paused`/`Interrupted`/`Failed` yang masih punya file aktif non-terminal sesuai aturan lifecycle, atau file dengan `.part`/checkpoint yang masih dapat di-resume. Sesi `Completed`, `Cancelled`, `Rejected` tidak masuk kecuali ada keputusan lain. |
+| `get_sessions_by_state(session_state: SessionState, local_device_id: str | None = None) -> list[TransferSessionDetail]` | State sesi yang dicari dan filter device lokal opsional. | Daftar detail sesi dengan state tersebut. | `StorageValidationError`, `StorageConsistencyError` | Baca | `session_state` harus nilai `SessionState` valid. Dipakai rekonsiliasi startup untuk menemukan sesi `Transferring` yang tertinggal. |
 
 #### 3.4.3 Pembaruan state
 
 | API | Parameter | Return | Error | Transaksional | Validasi |
 |---|---|---|---|---:|---|
-| `update_session_state(transfer_id: str, new_state: SessionState, *, updated_at_ns: int, completed_at_ns: int | None = None, error_code: str | None = None, error_message: str | None = None) -> TransferRecord` | ID sesi, state baru, timestamp, metadata error opsional. | Record sesi terbaru. | `StorageValidationError`, `StorageNotFoundError`, `StorageConflictError`, `StorageTransactionError` | Ya | State harus nilai SessionState valid. Storage tidak menggantikan state machine; Transfer Engine wajib memvalidasi transisi dengan `state.py` sebelum memanggil. Storage dapat melakukan pemeriksaan defensif dasar: baris ada, tidak update record hilang, timestamp tidak mundur secara tidak masuk akal jika kebijakan dipilih. |
-| `update_file_state(file_id: str, new_state: FileState, *, updated_at_ns: int, completed_at_ns: int | None = None, error_code: str | None = None, error_message: str | None = None) -> TransferFileRecord` | ID file, state baru, timestamp, metadata error opsional. | Record file terbaru. | `StorageValidationError`, `StorageNotFoundError`, `StorageConflictError`, `StorageTransactionError` | Ya | State valid. Transfer Engine bertanggung jawab atas transisi legal. Storage memverifikasi baris ada dan dapat menolak update yang jelas tidak konsisten, misalnya `Completed` dengan `offset_bytes < size_bytes` kecuali ada alasan yang didokumentasikan. |
+| `update_session_state(transfer_id: str, new_state: SessionState, *, updated_at_ns: int, completed_at_ns: int | None = None, error_code: str | None = None, error_message: str | None = None) -> TransferRecord` | ID sesi, state baru, timestamp, metadata error opsional. | Record sesi terbaru. | `StorageValidationError`, `StorageNotFoundError`, `StorageConflictError`, `StorageTransactionError` | Ya | State harus nilai SessionState valid. Storage memvalidasi keterjangkauan transisi dari state tersimpan memakai `state.py` dan menolak transisi ilegal dengan `StorageConflictError`. Guard kontekstual (misalnya `resume_negotiated`) tetap tanggung jawab Transfer Engine. `completed_at_ns` dipertahankan bila argumen `None`. |
+| `update_file_state(file_id: str, new_state: FileState, *, updated_at_ns: int, completed_at_ns: int | None = None, error_code: str | None = None, error_message: str | None = None) -> TransferFileRecord` | ID file, state baru, timestamp, metadata error opsional. | Record file terbaru. | `StorageValidationError`, `StorageNotFoundError`, `StorageConflictError`, `StorageTransactionError` | Ya | State valid. Storage memvalidasi keterjangkauan transisi dari state tersimpan dan menolak transisi ilegal dengan `StorageConflictError`; guard kontekstual tetap di Transfer Engine. `Completed` tetap ditolak bila `offset_bytes < size_bytes`. `completed_at_ns` dipertahankan bila argumen `None`. |
 
 #### 3.4.4 Checkpoint dan finalisasi
 
@@ -228,13 +231,13 @@ Rekomendasi: Transfer Engine memanggil `initialize_device_id()` saat startup seb
 |---|---|---|---|---:|---|
 | `update_file_checkpoint(file_id: str, *, new_offset_bytes: int, updated_at_ns: int, expected_previous_offset_bytes: int | None = None) -> CheckpointRecord` | ID file, offset baru, timestamp, offset sebelumnya opsional untuk optimistic check. | `CheckpointRecord`. | `StorageValidationError`, `StorageNotFoundError`, `StorageConflictError`, `StorageConsistencyError`, `StorageTransactionError` | Ya, wajib atomik | File harus ada. `new_offset_bytes` integer byte `0 <= new_offset_bytes <= size_bytes`. Jika `expected_previous_offset_bytes` diberikan, harus sama dengan checkpoint tersimpan. Aturan monotonic dibahas di Bagian 4.3. |
 | `get_latest_checkpoint(file_id: str) -> CheckpointRecord` | `file_id`. | Checkpoint terbaru. | `StorageValidationError`, `StorageNotFoundError`, `StorageConsistencyError` | Baca | File harus ada. |
-| `mark_file_completed(file_id: str, *, final_name: str, destination_path: str, sha256_verified: str, size_bytes: int, updated_at_ns: int, completed_at_ns: int) -> TransferFileRecord` | Metadata finalisasi file. | Record file Completed. | `StorageValidationError`, `StorageNotFoundError`, `StorageConflictError`, `StorageTransactionError` | Ya | Hanya dipanggil setelah file final lolos verifikasi dan finalisasi filesystem berhasil. `sha256_verified` harus sama dengan `sha256_expected` kecuali kebijakan khusus disetujui; default: wajib sama. `offset_bytes` harus sama dengan `size_bytes` saat complete. `file_state` menjadi `Completed`. |
+| `mark_file_completed(file_id: str, *, final_name: str, destination_path: str, sha256_verified: str, size_bytes: int, updated_at_ns: int, completed_at_ns: int) -> TransferFileRecord` | Metadata finalisasi file. | Record file Completed. | `StorageValidationError`, `StorageNotFoundError`, `StorageConflictError`, `StorageTransactionError` | Ya | Hanya dipanggil setelah file final lolos verifikasi dan finalisasi filesystem berhasil. `sha256_verified` harus sama dengan `sha256_expected` kecuali kebijakan khusus disetujui; default: wajib sama. `offset_bytes` harus sama dengan `size_bytes` saat complete. `file_state` saat ini harus `Verifying`, dan hasilnya menjadi `Completed`. |
 
 #### 3.4.5 Riwayat dan pembersihan
 
 | API | Parameter | Return | Error | Transaksional | Validasi |
 |---|---|---|---|---:|---|
-| `list_transfer_history(*, direction: str | None = None, limit: int | None = None, offset: int = 0) -> list[HistoryRecord]` | Filter arah, paging. | Daftar riwayat. | `StorageValidationError`, `StorageConsistencyError` | Baca | `direction` jika ada harus `outgoing`/`incoming`. `limit/offset` non-negative. Status riwayat dipetakan ke `Completed`, `Failed`, `Cancelled`, `Skipped` sesuai MVP 12. |
+| `list_transfer_history(*, direction: str | None = None, limit: int | None = None, offset: int = 0) -> list[HistoryRecord]` | Filter arah, paging. | Daftar riwayat. | `StorageValidationError`, `StorageConsistencyError` | Baca | `direction` jika ada harus `outgoing`/`incoming`. `limit/offset` non-negative. Status riwayat file dipetakan ke `Completed`, `Failed`, `Cancelled`, `Skipped` sesuai MVP 12. Setiap sesi `Rejected` menambah satu baris level sesi dengan `file_id=""`, `name=""`, `size_bytes=0`, `status="Rejected"`, dan `transfer_time_ns=COALESCE(completed_at_ns, updated_at_ns)`; baris file dan baris sesi digabung dengan `UNION ALL` agar urutan, filter arah, dan paging berlaku untuk keduanya. |
 | `delete_history_records(transfer_ids: list[str]) -> int` | Daftar sesi riwayat yang akan dihapus metadatanya. | Jumlah sesi terhapus. | `StorageValidationError`, `StorageConflictError`, `StorageTransactionError` | Ya | Hanya sesi yang memenuhi aturan Bagian 5 boleh dihapus. Penghapusan metadata tidak menghapus file final. |
 | `cleanup_transfer_metadata(transfer_id: str, *, mode: str) -> None` | `transfer_id`, mode cleanup. | `None`. | `StorageValidationError`, `StorageNotFoundError`, `StorageConflictError`, `StorageTransactionError` | Ya | Mode dibatasi, misalnya `cancelled_session`, `rejected_session`, `retire_unresumable`. Tidak boleh dipakai untuk menghapus file final. |
 
@@ -245,7 +248,8 @@ API berikut tidak eksplisit diminta sebagai nama, tetapi membantu Transfer Engin
 | API | Parameter | Return | Error | Transaksional | Validasi |
 |---|---|---|---|---:|---|
 | `get_files_by_transfer(transfer_id: str) -> list[TransferFileRecord]` | `transfer_id`. | Daftar file urut antrean. | `StorageValidationError`, `StorageNotFoundError` | Baca | UUID valid. |
-| `reset_file_for_retry(file_id: str, *, updated_at_ns: int, reset_offset_bytes: int) -> TransferFileRecord` | `file_id`, timestamp, offset baru. | Record file setelah reset metadata. | `StorageValidationError`, `StorageNotFoundError`, `StorageConflictError`, `StorageTransactionError` | Ya | `reset_offset_bytes` 0 untuk SHA mismatch sesuai MVP 8.2; untuk kasus lain harus sesuai keputusan Transfer Engine. Tidak menyentuh `.part` atau file final. |
+| `reset_file_for_retry(file_id: str, *, updated_at_ns: int, reset_offset_bytes: int) -> TransferFileRecord` | `file_id`, timestamp, offset baru. | Record file setelah reset metadata. | `StorageValidationError`, `StorageNotFoundError`, `StorageConflictError`, `StorageTransactionError` | Ya | Hanya diizinkan dari `Failed`; metadata verifikasi/finalisasi dan error dihapus. `reset_offset_bytes` 0 untuk SHA mismatch sesuai MVP 8.2; untuk kasus lain harus sesuai keputusan Transfer Engine. Tidak menyentuh `.part` atau file final. |
+| `discard_file_partial(file_id: str, *, updated_at_ns: int) -> TransferFileRecord` | `file_id`, timestamp. | Record file setelah partial dibuang. | `StorageValidationError`, `StorageNotFoundError`, `StorageConflictError`, `StorageTransactionError` | Ya | Hanya diizinkan dari `Cancelled` atau `Skipped`; state lain ditolak `StorageConflictError`. `offset_bytes` diset 0, `part_path` diset NULL, `last_error_code`/`last_error_message` dikosongkan, `updated_at_ns` diperbarui. Tidak menghapus `.part` atau file final; penghapusan `.part` adalah tanggung jawab Transfer Engine. |
 
 ## 4. Aturan transaksi dan durability
 
@@ -321,6 +325,7 @@ Storage menyimpan checkpoint, bukan isi `.part`. Pemeriksaan ukuran `.part` dila
 - Storage tidak mengizinkan SQL bebas dari caller sebagai bagian kontrak normal.
 - Update multi-baris yang harus konsisten bersama, misalnya menandai file aktif gagal dan sesi gagal, harus memakai transaksi tunggal di API tingkat lebih tinggi jika diimplementasikan. Jika tidak ada API gabungan, Transfer Engine harus menjalankan urutan yang aman dan dapat dipulihkan, lalu kontrak ini perlu diperbarui.
 - Storage dapat menyediakan helper transaksional seperti `mark_file_failed_and_session_failed(...)` di implementasi, tetapi API tersebut perlu disepakati agar tidak melanggar prinsip interface sederhana.
+- `create_transfer_with_files` adalah API gabungan untuk sesi dan file awalnya. Kedua jenis baris dibuat dalam satu transaksi, jadi kegagalan insert file tidak meninggalkan sesi kosong.
 
 ### 4.7 Rekomendasi pengaturan SQLite
 
@@ -330,6 +335,7 @@ Item berikut adalah rekomendasi teknis, bukan keputusan final MVP:
 - `PRAGMA synchronous=FULL` untuk durability checkpoint yang lebih kuat.
 - `PRAGMA foreign_keys=ON`.
 - Timeout/busy handler terbatas untuk lock singkat.
+- Satu koneksi SQLite dipakai oleh thread pemiliknya. Pembacaan status, riwayat, dan sesi resumable dari thread lain membuka koneksi singkat per panggilan, jadi `check_same_thread` tidak perlu dimatikan.
 
 Keputusan final nilai pragma membutuhkan persetujuan tim karena berdampak pada performa dan durability.
 
@@ -386,14 +392,20 @@ Keputusan final nilai pragma membutuhkan persetujuan tim karena berdampak pada p
 
 1. Transfer Engine menerima `OFFER` valid dan user menerima.
 2. Engine memanggil `initialize_device_id()` jika belum ada identitas lokal.
-3. Engine membuat `TransferRecord` dengan `session_state='AwaitingApproval'` atau langsung `Transferring` sesuai alur kontrol yang disepakati, lalu memanggil `create_transfer_session`.
-4. Engine memanggil `add_transfer_files` untuk semua file dalam antrean.
+3. Engine membuat `TransferRecord` dengan `session_state='AwaitingApproval'` atau langsung `Transferring` sesuai alur kontrol yang disepakati. Engine memanggil `create_transfer_with_files` agar sesi dan antrean file awalnya tersimpan dalam satu transaksi.
+4. Bila engine memilih dua panggilan terpisah, ia memanggil `create_transfer_session` lalu `add_transfer_files`, dan menangani kemungkinan sesi tanpa file bila panggilan kedua gagal.
 5. Saat file dimulai, Engine memvalidasi transisi lewat `state.py`, lalu memanggil `update_session_state(..., Transferring)` dan `update_file_state(..., Transferring)`.
 6. Untuk setiap chunk: File Writer menulis `.part`, `flush()`, `fsync()`, lalu Engine memanggil `update_file_checkpoint`.
 7. Setelah checkpoint commit sukses, Engine mengirim `ACK`.
 8. Setelah semua byte diterima, Engine menandai `Verifying`, memverifikasi SHA-256, memfinalisasi file.
 9. Engine memanggil `mark_file_completed`, lalu memperbarui state file/sesi berikutnya sesuai antrean.
 10. Saat antrean selesai, Engine memanggil `update_session_state(..., Completed, completed_at_ns=...)`.
+
+`peer_device_name` diisi dari nama peer Discovery saat sesi dibuat. Bila nama belum tersedia atau resolver gagal, nilainya jatuh ke `peer_device_id` peer.
+
+### 7.1.1 Offer ditolak
+
+Saat user menolak `OFFER`, Engine mencatat sesi dan filenya sebagai `Pending` lewat `create_transfer_with_files`, lalu mentransisikan `AwaitingApproval -> Rejected` dengan `updated_at_ns` dan `completed_at_ns` memakai timestamp yang sama. Direktori sesi tidak dibuat dan tidak ada `.part`. Jika pencatatan gagal dengan `StorageError`, Engine tetap mengirim `REJECT` ke pengirim.
 
 ### 7.2 Pause dan Resume
 

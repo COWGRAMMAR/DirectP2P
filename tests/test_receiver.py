@@ -81,6 +81,78 @@ class FailingWriter:
         self.closed = True
 
 
+class FailAfterWriter:
+    def __init__(self, inner, fail_after=1):
+        self.inner = inner
+        self.fail_after = fail_after
+        self.calls = 0
+
+    @property
+    def offset(self):
+        return self.inner.offset
+
+    def write_chunk(self, offset, payload):
+        if self.calls >= self.fail_after:
+            raise RuntimeError("simulated write failure")
+        self.calls += 1
+        return self.inner.write_chunk(offset, payload)
+
+    def close(self):
+        self.inner.close()
+
+
+class ScriptedEvent:
+    """Decision event that hands out a fixed list of values, one per wait()."""
+
+    def __init__(self, decision, values):
+        self.decision = decision
+        self.values = list(values)
+
+    def wait(self, timeout):
+        if not self.values:
+            return False
+        self.decision["value"] = self.values.pop(0)
+        return True
+
+    def clear(self):
+        pass
+
+
+class CancelOnWait:
+    """Decision event that raises the cancel flag instead of returning a value."""
+
+    def __init__(self, control):
+        self.control = control
+
+    def wait(self, timeout):
+        self.control["cancel_event"].set()
+        return False
+
+    def clear(self):
+        pass
+
+
+class StateRecordingEvent:
+    """Decision event that records the file and session state, then resumes."""
+
+    def __init__(self, decision, storage, file_id, transfer_id):
+        self.decision = decision
+        self.storage = storage
+        self.file_id = file_id
+        self.transfer_id = transfer_id
+        self.observed = None
+
+    def wait(self, timeout):
+        record = self.storage.get_transfer_file(self.file_id)
+        session = self.storage.get_transfer_session(self.transfer_id).transfer
+        self.observed = (record.file_state, session.session_state)
+        self.decision["value"] = "resume"
+        return True
+
+    def clear(self):
+        pass
+
+
 def sha(data=DATA):
     return hashlib.sha256(data).hexdigest()
 
@@ -131,6 +203,47 @@ def complete_frame(transfer_id=TRANSFER_ID, file_id=FILE_ID):
     )
 
 
+def resume_accept_frame(offset, transfer_id=TRANSFER_ID, file_id=FILE_ID):
+    return (
+        {
+            "type": "RESUME_ACCEPT",
+            "protocol_version": 1,
+            "transfer_id": transfer_id,
+            "file_id": file_id,
+            "offset": offset,
+        },
+        b"",
+    )
+
+
+def resume_reject_frame(
+    reason="SOURCE_CHANGED", transfer_id=TRANSFER_ID, file_id=FILE_ID
+):
+    return (
+        {
+            "type": "RESUME_REJECT",
+            "protocol_version": 1,
+            "transfer_id": transfer_id,
+            "file_id": file_id,
+            "reason": reason,
+        },
+        b"",
+    )
+
+
+def pause_ack_frame(offset, transfer_id=TRANSFER_ID, file_id=FILE_ID):
+    return (
+        {
+            "type": "PAUSE_ACK",
+            "protocol_version": 1,
+            "transfer_id": transfer_id,
+            "file_id": file_id,
+            "offset": offset,
+        },
+        b"",
+    )
+
+
 def encode(frames):
     buffer = FakeConnection()
     for header, payload in frames:
@@ -165,9 +278,98 @@ class ReceiverTestBase(unittest.TestCase):
         kwargs.setdefault("base_dir", self.base_dir)
         return Receiver(self.storage, **kwargs)
 
+    def control(self, *decisions, cancelled=False, paused=False):
+        cancel = threading.Event()
+        if cancelled:
+            cancel.set()
+        pause = threading.Event()
+        if paused:
+            pause.set()
+        decision = {"event": None, "value": None}
+        decision["event"] = ScriptedEvent(decision, decisions)
+        return {
+            "cancel_event": cancel,
+            "pause_event": pause,
+            "decision": decision,
+        }
+
     def assert_no_session(self, transfer_id=TRANSFER_ID):
         with self.assertRaises(StorageNotFoundError):
             self.storage.get_transfer_session(transfer_id)
+
+    def seed_incoming(
+        self,
+        *,
+        checkpoint=0,
+        part_bytes=None,
+        file_state=FileState.Interrupted,
+        session_state=SessionState.Interrupted,
+    ):
+        now = 123
+        session_dir = self.base_dir / TRANSFER_ID
+        session_dir.mkdir(parents=True)
+        self.storage.create_transfer_session(
+            TransferRecord(
+                transfer_id=TRANSFER_ID,
+                local_device_id=SELF_ID,
+                peer_device_id=PEER_ID,
+                peer_device_name=PEER_ID,
+                direction="incoming",
+                session_state=SessionState.Transferring,
+                created_at_ns=now,
+                updated_at_ns=now,
+                session_dir=str(session_dir),
+            )
+        )
+        part_path = session_dir / (FILE_ID + ".part")
+        self.storage.add_transfer_files(
+            TRANSFER_ID,
+            [
+                TransferFileRecord(
+                    file_id=FILE_ID,
+                    transfer_id=TRANSFER_ID,
+                    file_index=0,
+                    original_name="a.txt",
+                    final_name=None,
+                    size_bytes=len(DATA),
+                    sha256_expected=sha(),
+                    sha256_verified=None,
+                    file_state=FileState.Pending,
+                    offset_bytes=0,
+                    mtime_ns=None,
+                    source_path=None,
+                    destination_path=None,
+                    part_path=str(part_path),
+                    created_at_ns=now,
+                    updated_at_ns=now,
+                )
+            ],
+        )
+        if file_state == FileState.Completed:
+            checkpoint = len(DATA)
+        if checkpoint:
+            self.storage.update_file_checkpoint(
+                FILE_ID, new_offset_bytes=checkpoint, updated_at_ns=now
+            )
+        self.storage.update_file_state(
+            FILE_ID, FileState.Transferring, updated_at_ns=now
+        )
+        if file_state == FileState.Completed:
+            self.storage.update_file_state(
+                FILE_ID, FileState.Verifying, updated_at_ns=now
+            )
+            self.storage.update_file_state(
+                FILE_ID, FileState.Completed, updated_at_ns=now, completed_at_ns=now
+            )
+        elif file_state != FileState.Transferring:
+            self.storage.update_file_state(FILE_ID, file_state, updated_at_ns=now)
+        if session_state != SessionState.Transferring:
+            self.storage.update_session_state(
+                TRANSFER_ID, session_state, updated_at_ns=now
+            )
+        if part_bytes is not None:
+            part_path.write_bytes(part_bytes)
+        return part_path
 
     def assert_rejected(self, conn, reason):
         messages = read_all(conn)
@@ -224,6 +426,31 @@ class OfferTests(ReceiverTestBase):
         receiver.on_offer(offer_header(), conn)
         self.assertEqual(read_all(conn)[0][0]["type"], "ACCEPT")
 
+    def test_peer_name_resolver_used(self):
+        receiver = self.receiver(
+            approve=lambda offer: True,
+            part_writer=lambda path, size, file_id: FailingWriter(),
+            peer_name=lambda sender_id: "Named Peer",
+        )
+        conn = FakeConnection()
+        receiver.on_offer(offer_header(), conn)
+        detail = self.storage.get_transfer_session(TRANSFER_ID)
+        self.assertEqual(detail.transfer.peer_device_name, "Named Peer")
+
+    def test_peer_name_resolver_error_falls_back_to_id(self):
+        def boom(sender_id):
+            raise RuntimeError("resolver failed")
+
+        receiver = self.receiver(
+            approve=lambda offer: True,
+            part_writer=lambda path, size, file_id: FailingWriter(),
+            peer_name=boom,
+        )
+        conn = FakeConnection()
+        receiver.on_offer(offer_header(), conn)
+        detail = self.storage.get_transfer_session(TRANSFER_ID)
+        self.assertEqual(detail.transfer.peer_device_name, PEER_ID)
+
     def test_wrong_receiver_id_rejected(self):
         receiver = self.receiver(approve=lambda offer: True)
         conn = FakeConnection()
@@ -242,9 +469,7 @@ class OfferTests(ReceiverTestBase):
     def test_non_hex_hash_rejected(self):
         receiver = self.receiver(approve=lambda offer: True)
         conn = FakeConnection()
-        receiver.on_offer(
-            offer_header([offer_file(digest="z" * 64)]), conn
-        )
+        receiver.on_offer(offer_header([offer_file(digest="z" * 64)]), conn)
         self.assert_rejected(conn, "INVALID_OFFER")
         self.assert_no_session()
 
@@ -253,18 +478,35 @@ class OfferTests(ReceiverTestBase):
         for name in ["../x", "a/b", "a\\b", "", ".", "..", "a\x00b"]:
             with self.subTest(name=name):
                 conn = FakeConnection()
-                receiver.on_offer(
-                    offer_header([offer_file(name=name)]), conn
-                )
+                receiver.on_offer(offer_header([offer_file(name=name)]), conn)
                 self.assert_rejected(conn, "INVALID_OFFER")
                 self.assert_no_session()
+
+    def test_non_uuid_transfer_id_rejected_before_mkdir(self):
+        receiver = self.receiver(approve=lambda offer: True)
+        conn = FakeConnection()
+        # protocol.validate refuses to put a non-UUID transfer_id on the wire,
+        # so the REJECT is asserted at the receiver, not in conn.outgoing.
+        with mock.patch.object(receiver, "_reject") as reject:
+            receiver.on_offer(offer_header(transfer_id="../outside"), conn)
+        reject.assert_called_once()
+        self.assertEqual(reject.call_args[0][2], "INVALID_OFFER")
+        self.assertEqual(read_all(conn), [])
+        self.assertFalse(self.base_dir.exists())
+        self.assertFalse((self.dir / "outside").exists())
+
+    def test_non_uuid_file_id_rejected(self):
+        receiver = self.receiver(approve=lambda offer: True)
+        conn = FakeConnection()
+        receiver.on_offer(offer_header([offer_file(file_id="../../evil")]), conn)
+        self.assert_rejected(conn, "INVALID_OFFER")
+        self.assert_no_session()
+        self.assertEqual(list(self.dir.rglob("*.part")), [])
 
     def test_duplicate_file_id_rejected(self):
         receiver = self.receiver(approve=lambda offer: True)
         conn = FakeConnection()
-        receiver.on_offer(
-            offer_header([offer_file(), offer_file()]), conn
-        )
+        receiver.on_offer(offer_header([offer_file(), offer_file()]), conn)
         self.assert_rejected(conn, "INVALID_OFFER")
         self.assert_no_session()
 
@@ -273,7 +515,10 @@ class OfferTests(ReceiverTestBase):
         conn = FakeConnection()
         receiver.on_offer(offer_header(), conn)
         self.assert_rejected(conn, "REJECTED")
-        self.assert_no_session()
+        detail = self.storage.get_transfer_session(TRANSFER_ID)
+        self.assertEqual(detail.transfer.session_state, SessionState.Rejected)
+        self.assertTrue(all(f.file_state == FileState.Pending for f in detail.files))
+        self.assertFalse((self.base_dir / TRANSFER_ID).exists())
 
     def test_busy_rejects_second_offer(self):
         receiver = self.receiver(approve=lambda offer: True)
@@ -295,7 +540,9 @@ class OfferTests(ReceiverTestBase):
         )
         conn = FakeConnection()
         with mock.patch.object(
-            self.storage, "create_transfer_session", side_effect=StorageError("boom")
+            self.storage,
+            "create_transfer_with_files",
+            side_effect=StorageError("boom"),
         ):
             receiver.on_offer(offer_header(), conn)
         self.assert_rejected(conn, "RECEIVER_ERROR")
@@ -345,6 +592,10 @@ class OfferTests(ReceiverTestBase):
         self.storage.update_file_checkpoint(
             FILE_ID, new_offset_bytes=3, updated_at_ns=now
         )
+        self.storage.update_file_state(
+            FILE_ID, FileState.Transferring, updated_at_ns=now
+        )
+        self.storage.update_file_state(FILE_ID, FileState.Verifying, updated_at_ns=now)
         self.storage.mark_file_completed(
             FILE_ID,
             final_name="seed.txt",
@@ -359,7 +610,7 @@ class OfferTests(ReceiverTestBase):
         conn = FakeConnection()
         receiver.on_offer(offer_header(), conn)
 
-        self.assert_rejected(conn, "RECEIVER_ERROR")
+        self.assert_rejected(conn, "SESSION_MISMATCH")
         self.assertEqual(
             self.storage.get_transfer_session(TRANSFER_ID).transfer.session_state,
             SessionState.Completed,
@@ -391,9 +642,7 @@ class ChunkTests(ReceiverTestBase):
 
         destination = self.base_dir / TRANSFER_ID / "a.txt"
         self.assertEqual(destination.read_bytes(), data)
-        self.assertFalse(
-            (self.base_dir / TRANSFER_ID / (FILE_ID + ".part")).exists()
-        )
+        self.assertFalse((self.base_dir / TRANSFER_ID / (FILE_ID + ".part")).exists())
         record = self.storage.get_transfer_file(FILE_ID)
         self.assertEqual(record.file_state, FileState.Completed)
         self.assertEqual(record.sha256_verified, sha(data))
@@ -505,18 +754,20 @@ class ChunkTests(ReceiverTestBase):
             ["ACCEPT", "ACK", "ACK", "ACK", "COMPLETE_ACK"],
         )
         self.assertEqual(captured["writer"].calls, [0, len(part1)])
-        self.assertEqual(
-            (self.base_dir / TRANSFER_ID / "a.txt").read_bytes(), DATA
-        )
+        self.assertEqual((self.base_dir / TRANSFER_ID / "a.txt").read_bytes(), DATA)
 
     def test_write_failure_marks_failed_without_ack(self):
         receiver = self.receiver(
             approve=lambda offer: True,
+            control=self.control("retry"),
             part_writer=lambda path, size, file_id: FailingWriter(),
         )
         conn = connection(chunk_frame(0, DATA))
         receiver.on_offer(offer_header(), conn)
-        self.assertEqual([m[0]["type"] for m in read_all(conn)], ["ACCEPT"])
+        self.assertEqual(
+            [m[0]["type"] for m in read_all(conn)],
+            ["ACCEPT", "FILE_FAILED", "RESUME"],
+        )
         self.assertEqual(
             self.storage.get_transfer_file(FILE_ID).file_state, FileState.Failed
         )
@@ -526,8 +777,28 @@ class ChunkTests(ReceiverTestBase):
         )
         self.assertTrue(conn.closed)
 
+    def test_interrupt_keeps_terminal_state(self):
+        receiver = self.receiver(
+            approve=lambda offer: True,
+            control=self.control("retry"),
+            part_writer=lambda path, size, file_id: FailingWriter(),
+        )
+        conn = connection(chunk_frame(0, DATA))
+        receiver.on_offer(offer_header(), conn)
+        self.assertEqual(
+            self.storage.get_transfer_file(FILE_ID).file_state, FileState.Failed
+        )
+
+        receiver._interrupt(TRANSFER_ID, FILE_ID)
+
+        self.assertEqual(
+            self.storage.get_transfer_file(FILE_ID).file_state, FileState.Failed
+        )
+
     def test_checkpoint_failure_sends_no_ack(self):
-        receiver = self.receiver(approve=lambda offer: True)
+        receiver = self.receiver(
+            approve=lambda offer: True, control=self.control("retry")
+        )
         conn = connection(chunk_frame(0, DATA))
         with mock.patch.object(
             self.storage,
@@ -536,7 +807,10 @@ class ChunkTests(ReceiverTestBase):
         ):
             receiver.on_offer(offer_header(), conn)
 
-        self.assertEqual([m[0]["type"] for m in read_all(conn)], ["ACCEPT"])
+        self.assertEqual(
+            [m[0]["type"] for m in read_all(conn)],
+            ["ACCEPT", "FILE_FAILED", "RESUME"],
+        )
         self.assertEqual(
             self.storage.get_transfer_file(FILE_ID).file_state, FileState.Failed
         )
@@ -550,16 +824,15 @@ class ChunkTests(ReceiverTestBase):
         receiver = self.receiver(approve=lambda offer: True)
         conn = connection(chunk_frame(0, DATA[:5]))
         receiver.on_offer(offer_header(), conn)
-        self.assertEqual(
-            self.storage.get_transfer_file(FILE_ID).file_state,
-            FileState.Interrupted,
-        )
+        record = self.storage.get_transfer_file(FILE_ID)
+        self.assertEqual(record.file_state, FileState.Interrupted)
         self.assertEqual(
             self.storage.get_transfer_session(TRANSFER_ID).transfer.session_state,
             SessionState.Interrupted,
         )
         part = self.base_dir / TRANSFER_ID / (FILE_ID + ".part")
         self.assertEqual(part.read_bytes(), DATA[:5])
+        self.assertEqual(record.offset_bytes, 5)
 
 
 class CompleteTests(ReceiverTestBase):
@@ -576,24 +849,25 @@ class CompleteTests(ReceiverTestBase):
 
     def test_sha_mismatch_fails_file(self):
         files = [offer_file(digest="0" * 64)]
-        receiver = self.receiver(approve=lambda offer: True)
+        receiver = self.receiver(
+            approve=lambda offer: True, control=self.control("retry")
+        )
         conn = connection(chunk_frame(0, DATA), complete_frame())
         receiver.on_offer(offer_header(files), conn)
 
+        messages = [m[0] for m in read_all(conn)]
         self.assertEqual(
-            [m[0]["type"] for m in read_all(conn)], ["ACCEPT", "ACK"]
+            [m["type"] for m in messages], ["ACCEPT", "ACK", "FILE_FAILED", "RESUME"]
         )
+        self.assertEqual(messages[2]["reason"], "HASH_MISMATCH")
         record = self.storage.get_transfer_file(FILE_ID)
         self.assertEqual(record.file_state, FileState.Failed)
-        self.assertEqual(record.last_error_code, "HASH_MISMATCH")
         self.assertEqual(
             self.storage.get_transfer_session(TRANSFER_ID).transfer.session_state,
             SessionState.Failed,
         )
         self.assertFalse((self.base_dir / TRANSFER_ID / "a.txt").exists())
-        self.assertTrue(
-            (self.base_dir / TRANSFER_ID / (FILE_ID + ".part")).exists()
-        )
+        self.assertTrue((self.base_dir / TRANSFER_ID / (FILE_ID + ".part")).exists())
 
     def test_finalize_oserror_keeps_old_file(self):
         session_dir = self.base_dir / TRANSFER_ID
@@ -603,6 +877,7 @@ class CompleteTests(ReceiverTestBase):
 
         receiver = self.receiver(
             approve=lambda offer: True,
+            control=self.control("retry"),
             on_name_conflict=lambda file, dest: "overwrite",
         )
         conn = connection(chunk_frame(0, DATA), complete_frame())
@@ -612,7 +887,8 @@ class CompleteTests(ReceiverTestBase):
             receiver.on_offer(offer_header(), conn)
 
         self.assertEqual(
-            [m[0]["type"] for m in read_all(conn)], ["ACCEPT", "ACK"]
+            [m[0]["type"] for m in read_all(conn)],
+            ["ACCEPT", "ACK", "FILE_FAILED", "RESUME"],
         )
         self.assertEqual(destination.read_bytes(), b"old")
         self.assertEqual(
@@ -655,12 +931,8 @@ class ConflictTests(ReceiverTestBase):
         conn = connection(chunk_frame(0, DATA), complete_frame())
         receiver.on_offer(offer_header(), conn)
         self.assertEqual(destination.read_bytes(), DATA)
-        self.assertFalse(
-            (session_dir / (FILE_ID + ".part")).exists()
-        )
-        self.assertEqual(
-            self.storage.get_transfer_file(FILE_ID).final_name, "a.txt"
-        )
+        self.assertFalse((session_dir / (FILE_ID + ".part")).exists())
+        self.assertEqual(self.storage.get_transfer_file(FILE_ID).final_name, "a.txt")
 
     def test_rename_creates_unique_name(self):
         session_dir, destination = self._seed_destination()
@@ -687,6 +959,347 @@ class ConflictTests(ReceiverTestBase):
         self.assert_no_session()
 
 
+class LifecycleTests(ReceiverTestBase):
+    def test_receiver_cancel_sends_cancel_instead_of_ack(self):
+        control = self.control(cancelled=True)
+        receiver = self.receiver(approve=lambda offer: True, control=control)
+        conn = connection(chunk_frame(0, DATA))
+        receiver.on_offer(offer_header(), conn)
+
+        self.assertEqual([m[0]["type"] for m in read_all(conn)], ["ACCEPT", "CANCEL"])
+        record = self.storage.get_transfer_file(FILE_ID)
+        self.assertEqual(record.file_state, FileState.Cancelled)
+        self.assertEqual(record.offset_bytes, 0)
+        self.assertIsNone(record.part_path)
+        self.assertFalse((self.base_dir / TRANSFER_ID / (FILE_ID + ".part")).exists())
+        self.assertEqual(
+            self.storage.get_transfer_session(TRANSFER_ID).transfer.session_state,
+            SessionState.Cancelled,
+        )
+
+    def test_receiver_cancel_preserves_completed_file(self):
+        control = self.control()
+        files = [
+            offer_file(file_id=FILE_ID, name="a.txt"),
+            offer_file(file_id=FILE_ID2, name="b.txt"),
+        ]
+
+        def factory(path, size, file_id):
+            if file_id == FILE_ID2:
+                control["cancel_event"].set()
+            return PartFileWriter.open(
+                path, expected_size=size, storage=self.storage, file_id=file_id
+            )
+
+        receiver = self.receiver(
+            approve=lambda offer: True, control=control, part_writer=factory
+        )
+        conn = connection(
+            chunk_frame(0, DATA),
+            complete_frame(),
+            chunk_frame(0, DATA, file_id=FILE_ID2),
+        )
+        receiver.on_offer(offer_header(files), conn)
+
+        self.assertEqual(
+            self.storage.get_transfer_file(FILE_ID).file_state, FileState.Completed
+        )
+        self.assertTrue((self.base_dir / TRANSFER_ID / "a.txt").exists())
+        self.assertEqual(
+            self.storage.get_transfer_file(FILE_ID2).file_state, FileState.Cancelled
+        )
+        self.assertEqual(
+            self.storage.get_transfer_session(TRANSFER_ID).transfer.session_state,
+            SessionState.Cancelled,
+        )
+
+    def test_receiver_cancel_multi_file_marks_pending(self):
+        control = self.control()
+        files = [
+            offer_file(file_id=FILE_ID, name="a.txt"),
+            offer_file(file_id=FILE_ID2, name="b.txt"),
+        ]
+
+        def factory(path, size, file_id):
+            control["cancel_event"].set()
+            return PartFileWriter.open(
+                path, expected_size=size, storage=self.storage, file_id=file_id
+            )
+
+        receiver = self.receiver(
+            approve=lambda offer: True, control=control, part_writer=factory
+        )
+        conn = connection(chunk_frame(0, DATA))
+        receiver.on_offer(offer_header(files), conn)
+
+        self.assertEqual(
+            self.storage.get_transfer_file(FILE_ID).file_state, FileState.Cancelled
+        )
+        self.assertEqual(
+            self.storage.get_transfer_file(FILE_ID2).file_state, FileState.Cancelled
+        )
+
+    def test_receiver_skip_advances_queue(self):
+        control = self.control("skip")
+        files = [
+            offer_file(file_id=FILE_ID, name="a.txt", digest="0" * 64),
+            offer_file(file_id=FILE_ID2, name="b.txt"),
+        ]
+        receiver = self.receiver(approve=lambda offer: True, control=control)
+        conn = connection(
+            chunk_frame(0, DATA),
+            complete_frame(),
+            chunk_frame(0, DATA, file_id=FILE_ID2),
+            complete_frame(file_id=FILE_ID2),
+        )
+        receiver.on_offer(offer_header(files), conn)
+
+        self.assertEqual(
+            self.storage.get_transfer_file(FILE_ID).file_state, FileState.Skipped
+        )
+        self.assertEqual(
+            self.storage.get_transfer_file(FILE_ID2).file_state, FileState.Completed
+        )
+        types = [m[0]["type"] for m in read_all(conn)]
+        self.assertIn("FILE_FAILED", types)
+        self.assertIn("SKIP", types)
+
+    def test_receiver_cancel_while_awaiting_decision_sends_cancel(self):
+        control = {
+            "cancel_event": threading.Event(),
+            "decision": {"event": None, "value": None},
+        }
+        control["decision"]["event"] = CancelOnWait(control)
+        receiver = self.receiver(approve=lambda offer: True, control=control)
+        conn = connection(chunk_frame(0, b"hello worlx"), complete_frame())
+        receiver.on_offer(offer_header(), conn)
+
+        types = [m[0]["type"] for m in read_all(conn)]
+        self.assertIn("FILE_FAILED", types)
+        self.assertIn("CANCEL", types)
+        self.assertNotIn("ACK", types[types.index("FILE_FAILED") :])
+        self.assertEqual(
+            self.storage.get_transfer_file(FILE_ID).file_state, FileState.Cancelled
+        )
+        self.assertEqual(
+            self.storage.get_transfer_session(TRANSFER_ID).transfer.session_state,
+            SessionState.Cancelled,
+        )
+
+    def test_receiver_retry_after_hash_mismatch_starts_at_zero(self):
+        control = self.control("retry")
+        receiver = self.receiver(approve=lambda offer: True, control=control)
+        wrong = b"hello worlx"
+        conn = connection(
+            chunk_frame(0, wrong),
+            complete_frame(),
+            resume_accept_frame(0),
+            chunk_frame(0, DATA),
+            complete_frame(),
+        )
+        receiver.on_offer(offer_header(), conn)
+
+        self.assertEqual(
+            self.storage.get_transfer_file(FILE_ID).file_state, FileState.Completed
+        )
+        self.assertTrue((self.base_dir / TRANSFER_ID / "a.txt").exists())
+        resumes = [m[0] for m in read_all(conn) if m[0]["type"] == "RESUME"]
+        self.assertEqual(len(resumes), 1)
+        self.assertEqual(resumes[0]["receiver_offset"], 0)
+
+    def test_receiver_retry_continues_from_checkpoint(self):
+        control = self.control("retry")
+        calls = {"n": 0}
+
+        def factory(path, size, file_id):
+            calls["n"] += 1
+            inner = PartFileWriter.open(
+                path, expected_size=size, storage=self.storage, file_id=file_id
+            )
+            if calls["n"] == 1:
+                return FailAfterWriter(inner)
+            return inner
+
+        receiver = self.receiver(
+            approve=lambda offer: True, control=control, part_writer=factory
+        )
+        conn = connection(
+            chunk_frame(0, DATA[:5]),
+            chunk_frame(5, DATA[5:]),
+            resume_accept_frame(5),
+            chunk_frame(5, DATA[5:]),
+            complete_frame(),
+        )
+        receiver.on_offer(offer_header(), conn)
+
+        self.assertEqual(
+            self.storage.get_transfer_file(FILE_ID).file_state, FileState.Completed
+        )
+        resumes = [m[0] for m in read_all(conn) if m[0]["type"] == "RESUME"]
+        self.assertEqual(len(resumes), 1)
+        self.assertEqual(resumes[0]["receiver_offset"], 5)
+
+    def test_receiver_retry_reject_stays_failed(self):
+        control = self.control("retry", "cancel")
+        receiver = self.receiver(approve=lambda offer: True, control=control)
+        conn = connection(
+            chunk_frame(0, b"hello worlx"),
+            complete_frame(),
+            resume_reject_frame("SOURCE_CHANGED"),
+        )
+        with mock.patch.object(receiver, "_cancel_session") as cancel:
+            receiver.on_offer(offer_header(), conn)
+        cancel.assert_called_once()
+        self.assertEqual(
+            self.storage.get_transfer_file(FILE_ID).file_state, FileState.Failed
+        )
+        resumes = [m[0] for m in read_all(conn) if m[0]["type"] == "RESUME"]
+        self.assertEqual(len(resumes), 1)
+
+    def test_receiver_pause_sends_pause_at_chunk_boundary(self):
+        control = self.control("resume", paused=True)
+        receiver = self.receiver(approve=lambda offer: True, control=control)
+        conn = connection(
+            chunk_frame(0, DATA),
+            pause_ack_frame(len(DATA)),
+            resume_accept_frame(len(DATA)),
+            complete_frame(),
+        )
+        receiver.on_offer(offer_header(), conn)
+
+        types = [m[0]["type"] for m in read_all(conn)]
+        self.assertIn("PAUSE", types)
+        self.assertIn("RESUME", types)
+        self.assertEqual(
+            self.storage.get_transfer_file(FILE_ID).file_state, FileState.Completed
+        )
+
+    def test_receiver_transitions_paused_when_offset_matches(self):
+        control = self.control(paused=True)
+        recorder = StateRecordingEvent(
+            control["decision"], self.storage, FILE_ID, TRANSFER_ID
+        )
+        control["decision"]["event"] = recorder
+        receiver = self.receiver(approve=lambda offer: True, control=control)
+        conn = connection(
+            chunk_frame(0, DATA),
+            pause_ack_frame(len(DATA)),
+            resume_accept_frame(len(DATA)),
+            complete_frame(),
+        )
+        receiver.on_offer(offer_header(), conn)
+
+        self.assertEqual(recorder.observed, (FileState.Paused, SessionState.Paused))
+        self.assertEqual(
+            self.storage.get_transfer_file(FILE_ID).file_state, FileState.Completed
+        )
+        self.assertEqual(
+            self.storage.get_transfer_session(TRANSFER_ID).transfer.session_state,
+            SessionState.Completed,
+        )
+
+    def test_receiver_stays_interrupted_when_offset_differs(self):
+        control = self.control(paused=True)
+        receiver = self.receiver(approve=lambda offer: True, control=control)
+        conn = connection(chunk_frame(0, DATA), pause_ack_frame(len(DATA) + 1))
+        receiver.on_offer(offer_header(), conn)
+
+        self.assertEqual(
+            self.storage.get_transfer_file(FILE_ID).file_state, FileState.Interrupted
+        )
+        self.assertEqual(
+            self.storage.get_transfer_session(TRANSFER_ID).transfer.session_state,
+            SessionState.Interrupted,
+        )
+        self.assertEqual(
+            self.storage.get_latest_checkpoint(FILE_ID).offset_bytes, len(DATA)
+        )
+        types = [m[0]["type"] for m in read_all(conn)]
+        self.assertIn("PAUSE", types)
+        self.assertNotIn("RESUME", types)
+        self.assertNotIn("ACK", types)
+
+    def test_receiver_session_completed_with_skipped_file(self):
+        control = self.control("skip")
+        files = [offer_file(digest="0" * 64)]
+        receiver = self.receiver(approve=lambda offer: True, control=control)
+        conn = connection(chunk_frame(0, DATA), complete_frame())
+        receiver.on_offer(offer_header(files), conn)
+
+        self.assertEqual(
+            self.storage.get_transfer_file(FILE_ID).file_state, FileState.Skipped
+        )
+        self.assertEqual(
+            self.storage.get_transfer_session(TRANSFER_ID).transfer.session_state,
+            SessionState.Completed,
+        )
+
+
+class ResumeReconnectTests(ReceiverTestBase):
+    def test_resume_matches_existing_session(self):
+        self.seed_incoming(checkpoint=5, part_bytes=DATA[:5])
+        receiver = self.receiver(approve=lambda offer: False)
+        conn = connection(
+            resume_accept_frame(5),
+            chunk_frame(5, DATA[5:]),
+            complete_frame(),
+        )
+        receiver.on_offer(offer_header(), conn)
+
+        messages = read_all(conn)
+        types = [m[0]["type"] for m in messages]
+        self.assertIn("ACCEPT", types)
+        resume = next(m[0] for m in messages if m[0]["type"] == "RESUME")
+        self.assertEqual(resume["receiver_offset"], 5)
+        self.assertEqual(len(self.storage.get_files_by_transfer(TRANSFER_ID)), 1)
+        self.assertEqual(
+            self.storage.get_transfer_file(FILE_ID).file_state, FileState.Completed
+        )
+        self.assertEqual((self.base_dir / TRANSFER_ID / "a.txt").read_bytes(), DATA)
+
+    def test_resume_skips_completed_file(self):
+        self.seed_incoming(file_state=FileState.Completed)
+        receiver = self.receiver(approve=lambda offer: False)
+        conn = connection()
+        receiver.on_offer(offer_header(), conn)
+
+        types = [m[0]["type"] for m in read_all(conn)]
+        self.assertIn("ACCEPT", types)
+        self.assertNotIn("RESUME", types)
+        self.assertEqual(
+            self.storage.get_transfer_file(FILE_ID).file_state, FileState.Completed
+        )
+
+    def test_resume_truncates_part_larger_than_checkpoint(self):
+        part_path = self.seed_incoming(checkpoint=5, part_bytes=DATA[:5] + b"garbage")
+        receiver = self.receiver(approve=lambda offer: False)
+        conn = connection(
+            resume_accept_frame(5),
+            chunk_frame(5, DATA[5:]),
+            complete_frame(),
+        )
+        receiver.on_offer(offer_header(), conn)
+
+        self.assertEqual(
+            self.storage.get_transfer_file(FILE_ID).file_state, FileState.Completed
+        )
+        self.assertEqual((self.base_dir / TRANSFER_ID / "a.txt").read_bytes(), DATA)
+        self.assertFalse(part_path.exists())
+
+    def test_resume_rejects_part_smaller_than_checkpoint(self):
+        part_path = self.seed_incoming(checkpoint=10, part_bytes=DATA[:5])
+        receiver = self.receiver(approve=lambda offer: False)
+        conn = connection(resume_accept_frame(10))
+        receiver.on_offer(offer_header(), conn)
+
+        self.assertEqual(
+            self.storage.get_transfer_file(FILE_ID).file_state, FileState.Failed
+        )
+        types = [m[0]["type"] for m in read_all(conn)]
+        self.assertIn("FILE_FAILED", types)
+        self.assertEqual(part_path.read_bytes(), DATA[:5])
+
+
 class IntegrationTests(ReceiverTestBase):
     def test_listener_socketpair_end_to_end(self):
         # The client drives from a thread and _handle runs here: Storage's SQLite
@@ -694,9 +1307,7 @@ class IntegrationTests(ReceiverTestBase):
         data = b"integration payload"
         files = [offer_file(size=len(data), digest=sha(data))]
         receiver = self.receiver(approve=lambda offer: True)
-        listener = TcpListener(
-            on_offer=receiver.on_offer, is_busy=receiver.is_busy
-        )
+        listener = TcpListener(on_offer=receiver.on_offer, is_busy=receiver.is_busy)
         server, client = socket.socketpair()
         client.settimeout(5)
         observed = {}
@@ -735,9 +1346,7 @@ class IntegrationTests(ReceiverTestBase):
         self.assertEqual(observed["ack1"], 5)
         self.assertEqual(observed["complete"], "COMPLETE_ACK")
         self.assertFalse(receiver.is_busy())
-        self.assertEqual(
-            (self.base_dir / TRANSFER_ID / "a.txt").read_bytes(), data
-        )
+        self.assertEqual((self.base_dir / TRANSFER_ID / "a.txt").read_bytes(), data)
 
 
 if __name__ == "__main__":

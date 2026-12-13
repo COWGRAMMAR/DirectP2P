@@ -68,7 +68,7 @@ class TcpListener:
         except (ProtocolError, socket.timeout):
             conn.close()
             return
-        if header["type"] != "OFFER":
+        if header["type"] not in ("OFFER", "RESUME"):
             conn.close()
             return
         if self.is_busy():

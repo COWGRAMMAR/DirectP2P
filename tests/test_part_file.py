@@ -324,6 +324,7 @@ class DurabilityTests(PartFileTestCase):
         handle = mock.Mock()
         handle.write.side_effect = lambda data: (events.append("write"), len(data))[1]
         handle.flush.side_effect = lambda: events.append("flush")
+        writer._handle.close()
         writer._handle = handle
         with mock.patch(
             "src.transfer.part_file.os.fsync",
@@ -337,6 +338,7 @@ class DurabilityTests(PartFileTestCase):
         writer, _ = self.open_writer(storage=storage)
         handle = mock.Mock()
         handle.write.side_effect = OSError("disk full")
+        writer._handle.close()
         writer._handle = handle
         with self.assertRaises(OSError):
             writer.write_chunk(0, b"abc")
@@ -425,7 +427,7 @@ class RealStorageIntegrationTests(unittest.TestCase):
                     size_bytes=10,
                     sha256_expected="a" * 64,
                     sha256_verified=None,
-                    file_state=FileState.Transferring,
+                    file_state=FileState.Pending,
                     offset_bytes=0,
                     mtime_ns=None,
                     source_path=None,
@@ -436,6 +438,9 @@ class RealStorageIntegrationTests(unittest.TestCase):
                 )
             ],
         )[0]
+        self.storage.update_file_state(
+            self.file.file_id, FileState.Transferring, updated_at_ns=1
+        )
 
     def test_writes_update_real_checkpoint(self):
         with PartFileWriter.open(
@@ -451,6 +456,32 @@ class RealStorageIntegrationTests(unittest.TestCase):
             writer.write_chunk(5, b"world")
         self.assertEqual(
             self.storage.get_latest_checkpoint(self.file.file_id).offset_bytes, 10
+        )
+        with open(self.path, "rb") as handle:
+            self.assertEqual(handle.read(), b"helloworld")
+
+    def test_writer_reopens_from_real_db_checkpoint_after_restart(self):
+        with PartFileWriter.open(
+            self.path,
+            expected_size=self.file.size_bytes,
+            storage=self.storage,
+            file_id=self.file.file_id,
+        ) as writer:
+            writer.write_chunk(0, b"hello")
+
+        restarted = open_storage(os.path.join(self._tmp.name, "storage.db"))
+        self.addCleanup(restarted.close)
+        with PartFileWriter.open(
+            self.path,
+            expected_size=self.file.size_bytes,
+            storage=restarted,
+            file_id=self.file.file_id,
+        ) as writer:
+            self.assertEqual(writer.offset, 5)
+            writer.write_chunk(5, b"world")
+
+        self.assertEqual(
+            restarted.get_latest_checkpoint(self.file.file_id).offset_bytes, 10
         )
         with open(self.path, "rb") as handle:
             self.assertEqual(handle.read(), b"helloworld")

@@ -158,7 +158,7 @@ Selesai
   - [x] Menunggu dan memvalidasi ACK
   - [ ] Merespons perintah Pause
   - [ ] Merespons perintah Resume
-  - [ ] Merespons perintah Cancel
+  - [x] Merespons perintah Cancel
   - [x] Mengirim COMPLETE
 - [x] Receiver Engine
   - [x] Menerima dan memvalidasi OFFER
@@ -177,40 +177,40 @@ Selesai
   - [x] Melanjutkan antrean setelah file selesai
   - [x] Menghentikan antrean ketika file Failed
 9. Resume dan Recovery
-- [ ] Resume Negotiation
-  - [ ] Receiver mengirim RESUME
-  - [ ] Sender memvalidasi identitas dan sesi
-  - [ ] Sender memvalidasi file sumber
-  - [ ] Receiver memvalidasi .part dan checkpoint
-  - [ ] Kedua pihak menyepakati offset
-  - [ ] RESUME_ACCEPT
-  - [ ] RESUME_REJECT
-- [ ] Recovery setelah restart
-  - [ ] Mendeteksi session yang belum selesai
-  - [ ] Memuat metadata transfer
-  - [ ] Memulihkan status Interrupted
-  - [ ] Memulihkan daftar file dan checkpoint
-  - [ ] Mempertahankan file yang sudah Completed
-  - [ ] Tidak mengirim ulang file yang sudah Completed
-- [ ] Retry
-  - [ ] Retry dari status Failed
-  - [ ] Validasi ulang sumber
-  - [ ] Mengulang dari offset 0 jika SHA-256 mismatch
-  - [ ] Membersihkan data .part yang terbukti tidak valid
-- [ ] Skip
-  - [ ] Mengubah file Failed menjadi Skipped
-  - [ ] Melanjutkan antrean
-- [ ] Cancel Session
-  - [ ] Membatalkan seluruh file yang belum selesai
-  - [ ] Mempertahankan file Completed
-  - [ ] Membersihkan .part dan metadata resume yang relevan
+- [x] Resume Negotiation
+  - [x] Receiver mengirim RESUME
+  - [x] Sender memvalidasi identitas dan sesi
+  - [x] Sender memvalidasi file sumber
+  - [x] Receiver memvalidasi .part dan checkpoint
+  - [x] Kedua pihak menyepakati offset
+  - [x] RESUME_ACCEPT
+  - [x] RESUME_REJECT
+- [x] Recovery setelah restart
+  - [x] Mendeteksi session yang belum selesai
+  - [x] Memuat metadata transfer
+  - [x] Memulihkan status Interrupted
+  - [x] Memulihkan daftar file dan checkpoint
+  - [x] Mempertahankan file yang sudah Completed
+  - [x] Tidak mengirim ulang file yang sudah Completed
+- [x] Retry
+  - [x] Retry dari status Failed
+  - [x] Validasi ulang sumber
+  - [x] Mengulang dari offset 0 jika SHA-256 mismatch
+  - [x] Membersihkan data .part yang terbukti tidak valid
+- [x] Skip
+  - [x] Mengubah file Failed menjadi Skipped
+  - [x] Melanjutkan antrean
+- [x] Cancel Session
+  - [x] Membatalkan seluruh file yang belum selesai
+  - [x] Mempertahankan file Completed
+  - [x] Membersihkan .part dan metadata resume yang relevan
 10. Transfer Lifecycle dan Timeout
 - [x] Integrasi State Model dengan Transfer Engine
 - [x] Sinkronisasi Session State dan File State
 - [ ] Penanganan timeout
   - [x] OFFER_TIMEOUT = 20
   - [x] ACK_TIMEOUT = 20
-  - [ ] RESUME_TIMEOUT = 20
+  - [x] RESUME_TIMEOUT = 20
   - [x] TCP_CONNECT_TIMEOUT = 20
 - [x] Penanganan koneksi terputus
 - [x] Mengubah status menjadi Interrupted ketika koneksi terputus
@@ -308,10 +308,10 @@ Selesai
   - [x] Discovery tetap berjalan selama transfer
   - [x] Koneksi terputus tidak mematikan aplikasi
   - [ ] Pause dan Resume
-  - [ ] Retry dan Skip
-  - [ ] Cancel Session
-  - [ ] Resume setelah restart
-  - [ ] SHA-256 mismatch
+  - [x] Retry dan Skip
+  - [x] Cancel Session
+  - [x] Resume setelah restart
+  - [x] SHA-256 mismatch
   - [ ] Chunk duplikat akibat ACK hilang
   - [ ] Recovery .part dan checkpoint
 - [ ] LAN testing

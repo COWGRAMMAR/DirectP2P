@@ -4,7 +4,12 @@ import time
 import uuid
 from pathlib import Path
 
-from src.transfer.state import FileState, SessionState
+from src.transfer.state import (
+    FileState,
+    SessionState,
+    file_transition_allowed,
+    session_transition_allowed,
+)
 
 from .errors import (
     StorageConflictError,
@@ -134,6 +139,7 @@ _HISTORY_FILE_STATES = {
     FileState.Cancelled.value,
     FileState.Skipped.value,
 }
+
 
 def _is_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
@@ -312,14 +318,18 @@ class Storage:
         try:
             conn.execute(stmt)
         except sqlite3.Error as exc:
-            raise StorageTransactionError(f"failed to begin transaction: {exc}") from exc
+            raise StorageTransactionError(
+                f"failed to begin transaction: {exc}"
+            ) from exc
 
     def _commit(self):
         try:
             self._require_conn().execute("COMMIT")
         except sqlite3.Error as exc:
             self._rollback_quietly()
-            raise StorageTransactionError(f"failed to commit transaction: {exc}") from exc
+            raise StorageTransactionError(
+                f"failed to commit transaction: {exc}"
+            ) from exc
 
     def _rollback_quietly(self):
         conn = self._conn
@@ -334,7 +344,9 @@ class Storage:
         try:
             self._require_conn().execute("ROLLBACK")
         except sqlite3.Error as exc:
-            raise StorageTransactionError(f"failed to rollback transaction: {exc}") from exc
+            raise StorageTransactionError(
+                f"failed to rollback transaction: {exc}"
+            ) from exc
 
     def _map_db_error(self, exc):
         if isinstance(exc, sqlite3.IntegrityError):
@@ -368,7 +380,6 @@ class Storage:
     def _query_all(self, sql, params=()):
         cur = self._exec(sql, params)
         return cur.fetchall()
-
 
     # Device identity
 
@@ -411,10 +422,9 @@ class Storage:
             self._rollback_quietly()
             self._map_db_error(exc)
 
-
     # Session / file CRUD
 
-    def create_transfer_session(self, record):
+    def _validated_transfer_values(self, record):
         if not isinstance(record, TransferRecord):
             raise StorageValidationError("record must be TransferRecord")
         transfer_id = _require_uuid(record.transfer_id, "transfer_id")
@@ -435,23 +445,40 @@ class Storage:
             session_dir = _require_text(session_dir, "session_dir")
         last_error_code = _normalize_error_code(record.last_error_code)
         last_error_message = _normalize_error_message(record.last_error_message)
+        return (
+            transfer_id,
+            local_device_id,
+            peer_device_id,
+            peer_device_name,
+            direction,
+            session_state.value,
+            created_at_ns,
+            updated_at_ns,
+            completed_at_ns,
+            session_dir,
+            last_error_code,
+            last_error_message,
+        )
+
+    def _insert_transfer_row(self, values):
+        self._exec(
+            """
+            INSERT INTO transfers(
+                transfer_id, local_device_id, peer_device_id, peer_device_name,
+                direction, session_state, created_at_ns, updated_at_ns,
+                completed_at_ns, session_dir, last_error_code, last_error_message
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            values,
+        )
+
+    def create_transfer_session(self, record):
+        values = self._validated_transfer_values(record)
+        transfer_id = values[0]
 
         self._begin(immediate=True)
         try:
-            self._exec(
-                """
-                INSERT INTO transfers(
-                    transfer_id, local_device_id, peer_device_id, peer_device_name,
-                    direction, session_state, created_at_ns, updated_at_ns,
-                    completed_at_ns, session_dir, last_error_code, last_error_message
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    transfer_id, local_device_id, peer_device_id, peer_device_name,
-                    direction, session_state.value, created_at_ns, updated_at_ns,
-                    completed_at_ns, session_dir, last_error_code, last_error_message,
-                ),
-            )
+            self._insert_transfer_row(values)
             self._commit()
         except StorageError:
             self._rollback_quietly()
@@ -461,8 +488,7 @@ class Storage:
             self._map_db_error(exc)
         return self.get_transfer_session(transfer_id).transfer
 
-    def add_transfer_files(self, transfer_id, files):
-        transfer_id = _require_uuid(transfer_id, "transfer_id")
+    def _validated_file_rows(self, transfer_id, files):
         if not isinstance(files, list):
             raise StorageValidationError("files must be a list")
         normalized = []
@@ -474,9 +500,15 @@ class Storage:
             file_id = _require_uuid(f.file_id, "file_id")
             file_index = f.file_index
             if not _is_int(file_index) or file_index < 0:
-                raise StorageValidationError("file_index must be a non-negative integer")
+                raise StorageValidationError(
+                    "file_index must be a non-negative integer"
+                )
             original_name = _require_text(f.original_name, "original_name")
-            final_name = _require_text(f.final_name, "final_name") if f.final_name is not None else None
+            final_name = (
+                _require_text(f.final_name, "final_name")
+                if f.final_name is not None
+                else None
+            )
             size_bytes = _require_size(f.size_bytes, "size_bytes")
             sha256_expected = _require_sha256(f.sha256_expected, "sha256_expected")
             sha256_verified = (
@@ -485,6 +517,8 @@ class Storage:
                 else None
             )
             file_state = _require_file_state(f.file_state)
+            if file_state != FileState.Pending:
+                raise StorageValidationError("new file state must be Pending")
             offset_bytes = _require_offset(f.offset_bytes, "offset_bytes")
             if offset_bytes != 0:
                 raise StorageValidationError("new file offset_bytes must be 0")
@@ -493,9 +527,21 @@ class Storage:
             mtime_ns = (
                 _require_ns(f.mtime_ns, "mtime_ns") if f.mtime_ns is not None else None
             )
-            source_path = _require_text(f.source_path, "source_path") if f.source_path is not None else None
-            destination_path = _require_text(f.destination_path, "destination_path") if f.destination_path is not None else None
-            part_path = _require_text(f.part_path, "part_path") if f.part_path is not None else None
+            source_path = (
+                _require_text(f.source_path, "source_path")
+                if f.source_path is not None
+                else None
+            )
+            destination_path = (
+                _require_text(f.destination_path, "destination_path")
+                if f.destination_path is not None
+                else None
+            )
+            part_path = (
+                _require_text(f.part_path, "part_path")
+                if f.part_path is not None
+                else None
+            )
             created_at_ns = _require_ns(f.created_at_ns, "created_at_ns")
             updated_at_ns = _require_ns(f.updated_at_ns, "updated_at_ns")
             completed_at_ns = (
@@ -505,32 +551,58 @@ class Storage:
             )
             error_code = _normalize_error_code(f.last_error_code)
             error_message = _normalize_error_message(f.last_error_message)
-            normalized.append((
+            normalized.append(
+                (
+                    file_id,
+                    transfer_id,
+                    file_index,
+                    original_name,
+                    final_name,
+                    size_bytes,
+                    sha256_expected,
+                    sha256_verified,
+                    file_state.value,
+                    offset_bytes,
+                    mtime_ns,
+                    source_path,
+                    destination_path,
+                    part_path,
+                    created_at_ns,
+                    updated_at_ns,
+                    completed_at_ns,
+                    error_code,
+                    error_message,
+                )
+            )
+        return normalized
+
+    def _insert_file_rows(self, normalized):
+        self._executemany(
+            """
+            INSERT INTO transfer_files(
                 file_id, transfer_id, file_index, original_name, final_name,
-                size_bytes, sha256_expected, sha256_verified, file_state.value,
+                size_bytes, sha256_expected, sha256_verified, file_state,
                 offset_bytes, mtime_ns, source_path, destination_path, part_path,
-                created_at_ns, updated_at_ns, completed_at_ns, error_code, error_message,
-            ))
+                created_at_ns, updated_at_ns, completed_at_ns, last_error_code,
+                last_error_message
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            normalized,
+        )
+
+    def add_transfer_files(self, transfer_id, files):
+        transfer_id = _require_uuid(transfer_id, "transfer_id")
+        normalized = self._validated_file_rows(transfer_id, files)
 
         self._begin(immediate=True)
         try:
             row = self._query_one(
-                "SELECT transfer_id FROM transfers WHERE transfer_id = ?", (transfer_id,)
+                "SELECT transfer_id FROM transfers WHERE transfer_id = ?",
+                (transfer_id,),
             )
             if row is None:
                 raise StorageNotFoundError(f"transfer not found: {transfer_id}")
-            self._executemany(
-                """
-                INSERT INTO transfer_files(
-                    file_id, transfer_id, file_index, original_name, final_name,
-                    size_bytes, sha256_expected, sha256_verified, file_state,
-                    offset_bytes, mtime_ns, source_path, destination_path, part_path,
-                    created_at_ns, updated_at_ns, completed_at_ns, last_error_code,
-                    last_error_message
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                normalized,
-            )
+            self._insert_file_rows(normalized)
             self._commit()
         except StorageError:
             self._rollback_quietly()
@@ -539,6 +611,24 @@ class Storage:
             self._rollback_quietly()
             self._map_db_error(exc)
         return self.get_files_by_transfer(transfer_id)
+
+    def create_transfer_with_files(self, record, files):
+        values = self._validated_transfer_values(record)
+        transfer_id = values[0]
+        normalized = self._validated_file_rows(transfer_id, files)
+
+        self._begin(immediate=True)
+        try:
+            self._insert_transfer_row(values)
+            self._insert_file_rows(normalized)
+            self._commit()
+        except StorageError:
+            self._rollback_quietly()
+            raise
+        except sqlite3.Error as exc:
+            self._rollback_quietly()
+            self._map_db_error(exc)
+        return self.get_transfer_session(transfer_id)
 
     def get_transfer_session(self, transfer_id):
         transfer_id = _require_uuid(transfer_id, "transfer_id")
@@ -575,7 +665,6 @@ class Storage:
         )
         return [_row_file(r) for r in rows]
 
-
     def get_resumable_sessions(self, local_device_id=None):
         params = []
         where = "t.session_state IN ('Paused', 'Interrupted', 'Failed')"
@@ -605,29 +694,81 @@ class Storage:
             result.append(TransferSessionDetail(transfer=transfer, files=files))
         return result
 
-    def update_session_state(self, transfer_id, new_state, *, updated_at_ns, completed_at_ns=None, error_code=None, error_message=None):
+    def get_sessions_by_state(self, session_state, local_device_id=None):
+        state = _require_session_state(session_state)
+        params = [state.value]
+        where = "t.session_state = ?"
+        if local_device_id is not None:
+            local_device_id = _require_uuid(local_device_id, "local_device_id")
+            where += " AND t.local_device_id = ?"
+            params.append(local_device_id)
+        session_cols = ", ".join("t." + c.strip() for c in _SESSION_COLUMNS.split(","))
+        rows = self._query_all(
+            f"""
+            SELECT {session_cols}
+            FROM transfers t
+            WHERE {where}
+            ORDER BY t.updated_at_ns DESC
+            """,
+            tuple(params),
+        )
+        result = []
+        for row in rows:
+            transfer = _row_session(row)
+            files = self.get_files_by_transfer(transfer.transfer_id)
+            result.append(TransferSessionDetail(transfer=transfer, files=files))
+        return result
+
+    def update_session_state(
+        self,
+        transfer_id,
+        new_state,
+        *,
+        updated_at_ns,
+        completed_at_ns=None,
+        error_code=None,
+        error_message=None,
+    ):
         transfer_id = _require_uuid(transfer_id, "transfer_id")
         state = _require_session_state(new_state)
         updated_at_ns = _require_ns(updated_at_ns, "updated_at_ns")
-        completed_at_ns = _require_ns(completed_at_ns, "completed_at_ns") if completed_at_ns is not None else None
+        completed_at_ns = (
+            _require_ns(completed_at_ns, "completed_at_ns")
+            if completed_at_ns is not None
+            else None
+        )
         error_code = _normalize_error_code(error_code)
         error_message = _normalize_error_message(error_message)
 
         self._begin(immediate=True)
         try:
             row = self._query_one(
-                "SELECT transfer_id FROM transfers WHERE transfer_id = ?", (transfer_id,)
+                f"SELECT {_SESSION_COLUMNS} FROM transfers WHERE transfer_id = ?",
+                (transfer_id,),
             )
             if row is None:
                 raise StorageNotFoundError(f"transfer not found: {transfer_id}")
+            current = _row_session(row)
+            if not session_transition_allowed(current.session_state, state):
+                raise StorageConflictError(
+                    f"illegal session transition: {current.session_state.value} -> {state.value}"
+                )
             self._exec(
                 """
                 UPDATE transfers
-                SET session_state = ?, updated_at_ns = ?, completed_at_ns = ?,
+                SET session_state = ?, updated_at_ns = ?,
+                    completed_at_ns = COALESCE(?, completed_at_ns),
                     last_error_code = ?, last_error_message = ?
                 WHERE transfer_id = ?
                 """,
-                (state.value, updated_at_ns, completed_at_ns, error_code, error_message, transfer_id),
+                (
+                    state.value,
+                    updated_at_ns,
+                    completed_at_ns,
+                    error_code,
+                    error_message,
+                    transfer_id,
+                ),
             )
             self._commit()
         except StorageError:
@@ -638,11 +779,24 @@ class Storage:
             self._map_db_error(exc)
         return self.get_transfer_session(transfer_id).transfer
 
-    def update_file_state(self, file_id, new_state, *, updated_at_ns, completed_at_ns=None, error_code=None, error_message=None):
+    def update_file_state(
+        self,
+        file_id,
+        new_state,
+        *,
+        updated_at_ns,
+        completed_at_ns=None,
+        error_code=None,
+        error_message=None,
+    ):
         file_id = _require_uuid(file_id, "file_id")
         state = _require_file_state(new_state)
         updated_at_ns = _require_ns(updated_at_ns, "updated_at_ns")
-        completed_at_ns = _require_ns(completed_at_ns, "completed_at_ns") if completed_at_ns is not None else None
+        completed_at_ns = (
+            _require_ns(completed_at_ns, "completed_at_ns")
+            if completed_at_ns is not None
+            else None
+        )
         error_code = _normalize_error_code(error_code)
         error_message = _normalize_error_message(error_message)
 
@@ -655,18 +809,33 @@ class Storage:
             if row is None:
                 raise StorageNotFoundError(f"file not found: {file_id}")
             current = _row_file(row)
-            if state == FileState.Completed and current.offset_bytes != current.size_bytes:
+            if not file_transition_allowed(current.file_state, state):
+                raise StorageConflictError(
+                    f"illegal file transition: {current.file_state.value} -> {state.value}"
+                )
+            if (
+                state == FileState.Completed
+                and current.offset_bytes != current.size_bytes
+            ):
                 raise StorageConflictError(
                     "cannot mark file Completed when offset_bytes != size_bytes"
                 )
             self._exec(
                 """
                 UPDATE transfer_files
-                SET file_state = ?, updated_at_ns = ?, completed_at_ns = ?,
+                SET file_state = ?, updated_at_ns = ?,
+                    completed_at_ns = COALESCE(?, completed_at_ns),
                     last_error_code = ?, last_error_message = ?
                 WHERE file_id = ?
                 """,
-                (state.value, updated_at_ns, completed_at_ns, error_code, error_message, file_id),
+                (
+                    state.value,
+                    updated_at_ns,
+                    completed_at_ns,
+                    error_code,
+                    error_message,
+                    file_id,
+                ),
             )
             self._commit()
         except StorageError:
@@ -677,8 +846,14 @@ class Storage:
             self._map_db_error(exc)
         return self.get_transfer_file(file_id)
 
-
-    def update_file_checkpoint(self, file_id, *, new_offset_bytes, updated_at_ns, expected_previous_offset_bytes=None):
+    def update_file_checkpoint(
+        self,
+        file_id,
+        *,
+        new_offset_bytes,
+        updated_at_ns,
+        expected_previous_offset_bytes=None,
+    ):
         file_id = _require_uuid(file_id, "file_id")
         new_offset_bytes = _require_offset(new_offset_bytes, "new_offset_bytes")
         updated_at_ns = _require_ns(updated_at_ns, "updated_at_ns")
@@ -697,7 +872,10 @@ class Storage:
                 raise StorageNotFoundError(f"file not found: {file_id}")
             current = _row_file(row)
             old = current.offset_bytes
-            if expected_previous_offset_bytes is not None and old != expected_previous_offset_bytes:
+            if (
+                expected_previous_offset_bytes is not None
+                and old != expected_previous_offset_bytes
+            ):
                 raise StorageConflictError(
                     "expected_previous_offset_bytes does not match current offset"
                 )
@@ -752,8 +930,17 @@ class Storage:
             updated_at_ns=current.updated_at_ns,
         )
 
-
-    def mark_file_completed(self, file_id, *, final_name, destination_path, sha256_verified, size_bytes, updated_at_ns, completed_at_ns):
+    def mark_file_completed(
+        self,
+        file_id,
+        *,
+        final_name,
+        destination_path,
+        sha256_verified,
+        size_bytes,
+        updated_at_ns,
+        completed_at_ns,
+    ):
         file_id = _require_uuid(file_id, "file_id")
         final_name = _require_text(final_name, "final_name")
         destination_path = _require_text(destination_path, "destination_path")
@@ -771,12 +958,20 @@ class Storage:
             if row is None:
                 raise StorageNotFoundError(f"file not found: {file_id}")
             current = _row_file(row)
+            if current.file_state != FileState.Verifying:
+                raise StorageConflictError(
+                    f"mark_file_completed requires Verifying, got {current.file_state.value}"
+                )
             if current.size_bytes != size_bytes:
                 raise StorageConflictError("size_bytes does not match file record")
             if current.offset_bytes != current.size_bytes:
-                raise StorageConflictError("file offset_bytes must equal size_bytes before completion")
+                raise StorageConflictError(
+                    "file offset_bytes must equal size_bytes before completion"
+                )
             if sha256_verified != current.sha256_expected.lower():
-                raise StorageConflictError("sha256_verified does not match sha256_expected")
+                raise StorageConflictError(
+                    "sha256_verified does not match sha256_expected"
+                )
             self._exec(
                 """
                 UPDATE transfer_files
@@ -819,13 +1014,18 @@ class Storage:
             if row is None:
                 raise StorageNotFoundError(f"file not found: {file_id}")
             current = _row_file(row)
+            if current.file_state != FileState.Failed:
+                raise StorageConflictError(
+                    f"reset_file_for_retry requires Failed, got {current.file_state.value}"
+                )
             if reset_offset_bytes > current.size_bytes:
                 raise StorageValidationError("reset_offset_bytes must be <= size_bytes")
             self._exec(
                 """
                 UPDATE transfer_files
-                SET offset_bytes = ?, updated_at_ns = ?, completed_at_ns = NULL,
-                    last_error_code = NULL, last_error_message = NULL
+                SET offset_bytes = ?, updated_at_ns = ?,
+                    sha256_verified = NULL, final_name = NULL, destination_path = NULL,
+                    completed_at_ns = NULL, last_error_code = NULL, last_error_message = NULL
                 WHERE file_id = ?
                 """,
                 (reset_offset_bytes, updated_at_ns, file_id),
@@ -839,33 +1039,83 @@ class Storage:
             self._map_db_error(exc)
         return self.get_transfer_file(file_id)
 
+    def discard_file_partial(self, file_id, *, updated_at_ns):
+        file_id = _require_uuid(file_id, "file_id")
+        updated_at_ns = _require_ns(updated_at_ns, "updated_at_ns")
+
+        self._begin(immediate=True)
+        try:
+            row = self._query_one(
+                f"SELECT {_FILE_COLUMNS} FROM transfer_files WHERE file_id = ?",
+                (file_id,),
+            )
+            if row is None:
+                raise StorageNotFoundError(f"file not found: {file_id}")
+            current = _row_file(row)
+            if current.file_state not in (FileState.Cancelled, FileState.Skipped):
+                raise StorageConflictError(
+                    "discard_file_partial requires Cancelled or Skipped, "
+                    f"got {current.file_state.value}"
+                )
+            self._exec(
+                """
+                UPDATE transfer_files
+                SET offset_bytes = 0, part_path = NULL, updated_at_ns = ?,
+                    last_error_code = NULL, last_error_message = NULL
+                WHERE file_id = ?
+                """,
+                (updated_at_ns, file_id),
+            )
+            self._commit()
+        except StorageError:
+            self._rollback_quietly()
+            raise
+        except sqlite3.Error as exc:
+            self._rollback_quietly()
+            self._map_db_error(exc)
+        return self.get_transfer_file(file_id)
 
     def list_transfer_history(self, *, direction=None, limit=None, offset=0):
         if direction is not None:
             direction = _require_direction(direction)
         if limit is not None:
             if not _is_int(limit) or limit < 0:
-                raise StorageValidationError("limit must be a non-negative integer or None")
+                raise StorageValidationError(
+                    "limit must be a non-negative integer or None"
+                )
         if not _is_int(offset) or offset < 0:
             raise StorageValidationError("offset must be a non-negative integer")
 
         params = []
-        where = "f.file_state IN ('Completed','Failed','Cancelled','Skipped')"
+        file_where = "f.file_state IN ('Completed','Failed','Cancelled','Skipped')"
+        session_where = "t.session_state = 'Rejected'"
         if direction is not None:
-            where += " AND t.direction = ?"
-            params.append(direction)
+            file_where += " AND t.direction = ?"
+            session_where += " AND t.direction = ?"
+            params.extend([direction, direction])
         sql = f"""
-            SELECT
-                t.transfer_id, f.file_id, f.original_name, f.final_name,
-                f.size_bytes, f.completed_at_ns AS file_completed_at_ns,
-                t.completed_at_ns AS session_completed_at_ns,
-                f.updated_at_ns AS file_updated_at_ns,
-                t.peer_device_name, t.direction, f.file_state
-            FROM transfer_files f
-            JOIN transfers t ON t.transfer_id = f.transfer_id
-            WHERE {where}
-            ORDER BY COALESCE(f.completed_at_ns, t.completed_at_ns, f.updated_at_ns) DESC,
-                     f.file_index ASC
+            SELECT * FROM (
+                SELECT
+                    t.transfer_id, f.file_id, f.original_name, f.final_name,
+                    f.size_bytes, f.completed_at_ns AS file_completed_at_ns,
+                    t.completed_at_ns AS session_completed_at_ns,
+                    f.updated_at_ns AS file_updated_at_ns,
+                    t.peer_device_name, t.direction, f.file_state, f.file_index
+                FROM transfer_files f
+                JOIN transfers t ON t.transfer_id = f.transfer_id
+                WHERE {file_where}
+                UNION ALL
+                SELECT
+                    t.transfer_id, '', '', '',
+                    0, NULL,
+                    t.completed_at_ns,
+                    t.updated_at_ns,
+                    t.peer_device_name, t.direction, 'Rejected', 0
+                FROM transfers t
+                WHERE {session_where}
+            )
+            ORDER BY COALESCE(file_completed_at_ns, session_completed_at_ns, file_updated_at_ns) DESC,
+                     file_index ASC
         """
         if limit is not None:
             sql += " LIMIT ? OFFSET ?"
@@ -883,17 +1133,19 @@ class Storage:
                 transfer_time_ns = row["session_completed_at_ns"]
             if transfer_time_ns is None:
                 transfer_time_ns = row["file_updated_at_ns"]
-            records.append(HistoryRecord(
-                transfer_id=row["transfer_id"],
-                file_id=row["file_id"],
-                name=name,
-                extension=ext.lstrip("."),
-                size_bytes=row["size_bytes"],
-                transfer_time_ns=transfer_time_ns,
-                peer_device_name=row["peer_device_name"],
-                direction=row["direction"],
-                status=row["file_state"],
-            ))
+            records.append(
+                HistoryRecord(
+                    transfer_id=row["transfer_id"],
+                    file_id=row["file_id"],
+                    name=name,
+                    extension=ext.lstrip("."),
+                    size_bytes=row["size_bytes"],
+                    transfer_time_ns=transfer_time_ns,
+                    peer_device_name=row["peer_device_name"],
+                    direction=row["direction"],
+                    status=row["file_state"],
+                )
+            )
         return records
 
     def _delete_transfer_rows(self, transfer_id):
@@ -962,20 +1214,32 @@ class Storage:
 
             if mode == "rejected_session":
                 if transfer.session_state != SessionState.Rejected:
-                    raise StorageConflictError("rejected_session mode requires Rejected session")
+                    raise StorageConflictError(
+                        "rejected_session mode requires Rejected session"
+                    )
             elif mode == "cancelled_session":
                 if transfer.session_state != SessionState.Cancelled:
-                    raise StorageConflictError("cancelled_session mode requires Cancelled session")
+                    raise StorageConflictError(
+                        "cancelled_session mode requires Cancelled session"
+                    )
                 if states.intersection(_ACTIVE_FILE_STATES):
-                    raise StorageConflictError("cancelled_session has active/resumable files")
+                    raise StorageConflictError(
+                        "cancelled_session has active/resumable files"
+                    )
             elif mode == "retire_unresumable":
                 if states.intersection(_ACTIVE_FILE_STATES):
-                    raise StorageConflictError("retire_unresumable has active/resumable files")
+                    raise StorageConflictError(
+                        "retire_unresumable has active/resumable files"
+                    )
                 if transfer.session_state in {
-                    SessionState.Paused, SessionState.Interrupted, SessionState.Transferring,
+                    SessionState.Paused,
+                    SessionState.Interrupted,
+                    SessionState.Transferring,
                     SessionState.AwaitingApproval,
                 }:
-                    raise StorageConflictError("retire_unresumable requires terminal/non-active session")
+                    raise StorageConflictError(
+                        "retire_unresumable requires terminal/non-active session"
+                    )
 
             self._delete_transfer_rows(transfer_id)
             self._commit()

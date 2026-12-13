@@ -8,8 +8,11 @@ import unittest
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
+import src.transfer.receiver as receiver_module
 from src.app import Application
+from src.file_integrity import sha256_file as real_sha256_file
 from src.network.discovery import (
     DiscoveryService,
     PROTOCOL_VERSION as DISCOVERY_PROTOCOL_VERSION,
@@ -144,8 +147,7 @@ class IntegrationTestCase(unittest.TestCase):
     @staticmethod
     def any_finished(events, error):
         return any(
-            e.kind == "transfer_finished"
-            and (e.data["error"] is not None) == error
+            e.kind == "transfer_finished" and (e.data["error"] is not None) == error
             for e in events
         )
 
@@ -181,21 +183,17 @@ class IntegrationTestCase(unittest.TestCase):
         finished_before = len(
             [e for e in sender_events if e.kind == "transfer_finished"]
         )
-        sender.app.send_files(
-            self.device_id(receiver), [str(p) for p in paths]
-        )
+        sender.app.send_files(self.device_id(receiver), [str(p) for p in paths])
         self.assertTrue(
             wait_until(
-                lambda: len(
-                    [e for e in receiver_events if e.kind == "offer_received"]
-                )
-                > offers_before,
+                lambda: (
+                    len([e for e in receiver_events if e.kind == "offer_received"])
+                    > offers_before
+                ),
                 timeout,
             )
         )
-        offer = [
-            e for e in receiver_events if e.kind == "offer_received"
-        ][-1]
+        offer = [e for e in receiver_events if e.kind == "offer_received"][-1]
         self.assertTrue(receiver.app.accept_transfer())
         self.assertTrue(
             wait_until(
@@ -210,6 +208,82 @@ class IntegrationTestCase(unittest.TestCase):
         self.wait_completed(receiver, transfer_id, timeout)
         self.wait_completed(sender, transfer_id, timeout)
         return transfer_id
+
+    def start_nodes(self, *names):
+        nodes = [self.make_node(name) for name in names]
+        for node in nodes:
+            node.app.start()
+        return nodes
+
+    def begin_transfer(self, sender, receiver, paths):
+        receiver_id = self.link(sender, receiver)
+        offers_before = len([e for e in receiver.events if e.kind == "offer_received"])
+        sender.app.send_files(receiver_id, [str(p) for p in paths])
+        self.assertTrue(
+            wait_until(
+                lambda: (
+                    len([e for e in receiver.events if e.kind == "offer_received"])
+                    > offers_before
+                )
+            )
+        )
+        offer = [e for e in receiver.events if e.kind == "offer_received"][-1]
+        self.assertTrue(receiver.app.accept_transfer())
+        return offer.data["transfer_id"]
+
+    def session_state(self, node, transfer_id):
+        record = self.detail(node, transfer_id)
+        return None if record is None else record.transfer.session_state
+
+    def file_states(self, node, transfer_id):
+        record = self.detail(node, transfer_id)
+        if record is None:
+            return None
+        return tuple(f.file_state for f in record.files)
+
+    def wait_session_state(self, node, transfer_id, state, timeout=15):
+        self.assertTrue(
+            wait_until(lambda: self.session_state(node, transfer_id) == state, timeout),
+            msg="session did not reach {}".format(state),
+        )
+
+    def wait_file_state(self, node, transfer_id, index, state, timeout=15):
+        def check():
+            record = self.detail(node, transfer_id)
+            return (
+                record is not None
+                and len(record.files) > index
+                and record.files[index].file_state == state
+            )
+
+        self.assertTrue(
+            wait_until(check, timeout),
+            msg="file {} did not reach {}".format(index, state),
+        )
+
+    def corrupt_first_verification(self):
+        calls = {"count": 0}
+
+        def fake(path):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return "0" * 64
+            return real_sha256_file(path)
+
+        return mock.patch.object(receiver_module, "sha256_file", side_effect=fake)
+
+    def run_skip_flow(self):
+        a, b = self.start_nodes("a", "b")
+        first = self.write_file("first.txt", b"first payload")
+        second = self.write_file("second.txt", b"second payload")
+        with self.corrupt_first_verification():
+            transfer_id = self.begin_transfer(a, b, [first, second])
+            self.wait_file_state(b, transfer_id, 0, FileState.Failed)
+            self.wait_file_state(a, transfer_id, 0, FileState.Failed)
+            self.assertTrue(b.app.skip_file())
+            self.wait_completed(b, transfer_id)
+            self.wait_completed(a, transfer_id)
+        return a, b, transfer_id, second
 
     # Requirement 1
 
@@ -416,9 +490,7 @@ class IntegrationTestCase(unittest.TestCase):
         c.app.send_files(b_id, [str(path_c)])
         self.assertTrue(wait_until(lambda: self.any_finished(c_events, True)))
         busy = next(
-            e
-            for e in c_events
-            if e.kind == "transfer_finished" and e.data["error"]
+            e for e in c_events if e.kind == "transfer_finished" and e.data["error"]
         )
         self.assertIn("BUSY", busy.data["error"])
 
@@ -429,19 +501,13 @@ class IntegrationTestCase(unittest.TestCase):
         c.app.send_files(b_id, [str(path_c)])
         self.assertTrue(
             wait_until(
-                lambda: len(
-                    [e for e in b_events if e.kind == "offer_received"]
-                )
-                >= 2
+                lambda: len([e for e in b_events if e.kind == "offer_received"]) >= 2
             )
         )
         self.assertTrue(b.app.accept_transfer())
         self.assertTrue(
             wait_until(
-                lambda: len(
-                    [e for e in c_events if e.kind == "transfer_finished"]
-                )
-                >= 2
+                lambda: len([e for e in c_events if e.kind == "transfer_finished"]) >= 2
             )
         )
         successes = [
@@ -554,6 +620,139 @@ class IntegrationTestCase(unittest.TestCase):
         destination = b.receive_dir / transfer_id / "after_drop.txt"
         self.assertEqual(destination.read_bytes(), b"recovered payload")
 
+    # Lifecycle controls
+
+    def test_integration_cancel_while_waiting_ack(self):
+        a, b = self.start_nodes("a", "b")
+        first_payload = b"first file payload"
+        first = self.write_file("first.txt", first_payload)
+        second = self.write_file("second.bin", bytes(range(256)) * 32768)
+        transfer_id = self.begin_transfer(a, b, [first, second])
+
+        self.wait_file_state(b, transfer_id, 0, FileState.Completed)
+        self.assertTrue(b.app.cancel_transfer())
+        self.wait_session_state(b, transfer_id, SessionState.Cancelled)
+        self.wait_session_state(a, transfer_id, SessionState.Cancelled)
+
+        self.assertEqual(list(b.receive_dir.rglob("*.part")), [])
+        record = self.detail(b, transfer_id)
+        completed = record.files[0]
+        self.assertEqual(completed.file_state, FileState.Completed)
+        self.assertEqual(
+            (b.receive_dir / transfer_id / completed.final_name).read_bytes(),
+            first_payload,
+        )
+
+    def test_integration_cancel_multi_file(self):
+        a, b = self.start_nodes("a", "b")
+        first = self.write_file("one.txt", b"one")
+        second = self.write_file("two.bin", bytes(range(256)) * 32768)
+        third = self.write_file("three.txt", b"three")
+        transfer_id = self.begin_transfer(a, b, [first, second, third])
+
+        self.wait_file_state(b, transfer_id, 0, FileState.Completed)
+        self.assertTrue(b.app.cancel_transfer())
+        self.wait_session_state(b, transfer_id, SessionState.Cancelled)
+        self.wait_session_state(a, transfer_id, SessionState.Cancelled)
+
+        for node in (a, b):
+            states = self.file_states(node, transfer_id)
+            self.assertEqual(states[0], FileState.Completed)
+            self.assertEqual(states[1], FileState.Cancelled)
+            self.assertEqual(states[2], FileState.Cancelled)
+
+    def test_integration_cancel_while_awaiting_decision(self):
+        a, b = self.start_nodes("a", "b")
+        path = self.write_file("decision.txt", b"decision payload")
+        with self.corrupt_first_verification():
+            transfer_id = self.begin_transfer(a, b, [path])
+            self.wait_file_state(b, transfer_id, 0, FileState.Failed)
+            self.wait_file_state(a, transfer_id, 0, FileState.Failed)
+
+            self.assertTrue(b.app.cancel_transfer())
+
+            self.wait_session_state(b, transfer_id, SessionState.Cancelled)
+            self.wait_session_state(a, transfer_id, SessionState.Cancelled)
+            self.wait_file_state(b, transfer_id, 0, FileState.Cancelled)
+            self.wait_file_state(a, transfer_id, 0, FileState.Cancelled)
+
+        self.assertEqual(list(b.receive_dir.rglob("*.part")), [])
+
+    def test_integration_retry_after_sha_mismatch(self):
+        a, b = self.start_nodes("a", "b")
+        payload = b"retry payload " * 1000
+        path = self.write_file("retry.txt", payload)
+        with self.corrupt_first_verification():
+            transfer_id = self.begin_transfer(a, b, [path])
+            self.wait_file_state(b, transfer_id, 0, FileState.Failed)
+            self.wait_file_state(a, transfer_id, 0, FileState.Failed)
+            self.assertTrue(b.app.retry_file())
+            self.wait_completed(b, transfer_id)
+            self.wait_completed(a, transfer_id)
+
+        record = self.detail(b, transfer_id)
+        entry = record.files[0]
+        destination = b.receive_dir / transfer_id / entry.final_name
+        self.assertEqual(
+            hashlib.sha256(destination.read_bytes()).hexdigest(),
+            hashlib.sha256(payload).hexdigest(),
+        )
+
+    def test_integration_retry_changed_source_stays_failed(self):
+        a, b = self.start_nodes("a", "b")
+        path = self.write_file("changed.txt", b"original payload")
+        with self.corrupt_first_verification():
+            transfer_id = self.begin_transfer(a, b, [path])
+            self.wait_file_state(b, transfer_id, 0, FileState.Failed)
+            self.wait_file_state(a, transfer_id, 0, FileState.Failed)
+
+            path.write_bytes(b"changed payload!")
+            self.assertTrue(b.app.retry_file())
+            time.sleep(0.3)
+            self.wait_file_state(a, transfer_id, 0, FileState.Failed)
+            self.wait_file_state(b, transfer_id, 0, FileState.Failed)
+
+            self.assertTrue(b.app.cancel_transfer())
+            self.assertTrue(
+                wait_until(lambda: not a.app.is_busy() and not b.app.is_busy())
+            )
+
+    def test_integration_skip_advances_queue(self):
+        a, b, transfer_id, _second = self.run_skip_flow()
+        record = self.detail(b, transfer_id)
+        self.assertEqual(record.files[0].file_state, FileState.Skipped)
+        self.assertEqual(record.files[1].file_state, FileState.Completed)
+        self.assertEqual(record.transfer.session_state, SessionState.Completed)
+        destination = b.receive_dir / transfer_id / record.files[1].final_name
+        self.assertEqual(destination.read_bytes(), b"second payload")
+
+    def test_integration_peers_in_sync_after_skip(self):
+        a, b, transfer_id, _second = self.run_skip_flow()
+        self.assertEqual(
+            self.session_state(a, transfer_id), self.session_state(b, transfer_id)
+        )
+        self.assertEqual(
+            self.file_states(a, transfer_id), self.file_states(b, transfer_id)
+        )
+
+    def test_integration_peers_in_sync_after_cancel(self):
+        a, b = self.start_nodes("a", "b")
+        first = self.write_file("one.txt", b"one")
+        second = self.write_file("two.bin", bytes(range(256)) * 32768)
+        transfer_id = self.begin_transfer(a, b, [first, second])
+
+        self.wait_file_state(b, transfer_id, 0, FileState.Completed)
+        self.assertTrue(b.app.cancel_transfer())
+        self.wait_session_state(b, transfer_id, SessionState.Cancelled)
+        self.wait_session_state(a, transfer_id, SessionState.Cancelled)
+
+        self.assertEqual(
+            self.session_state(a, transfer_id), self.session_state(b, transfer_id)
+        )
+        self.assertEqual(
+            self.file_states(a, transfer_id), self.file_states(b, transfer_id)
+        )
+
     # Requirement 15
 
     def test_shutdown_leaves_no_threads_or_ports(self):
@@ -573,6 +772,40 @@ class IntegrationTestCase(unittest.TestCase):
             finally:
                 probe.close()
         self.assertTrue(wait_until(lambda: threading.active_count() <= baseline))
+
+    # Resume after restart
+
+    def test_integration_restart_then_resume_from_checkpoint(self):
+        a, b = self.start_nodes("a", "b")
+        payload = bytes(range(256)) * 10240
+        path = self.write_file("resume.bin", payload)
+        with mock.patch.object(
+            receiver_module.Receiver, "_send_ack", side_effect=OSError("drop")
+        ):
+            transfer_id = self.begin_transfer(a, b, [path])
+            self.wait_session_state(a, transfer_id, SessionState.Interrupted)
+            self.wait_session_state(b, transfer_id, SessionState.Interrupted)
+        record = self.detail(b, transfer_id)
+        offset = record.files[0].offset_bytes
+        self.assertGreater(offset, 0)
+        self.assertLess(offset, len(payload))
+
+        a.app.shutdown()
+        b.app.shutdown()
+
+        a2 = self.make_node("a2", db_path=a.db_path, receive_dir=a.receive_dir)
+        b2 = self.make_node("b2", db_path=b.db_path, receive_dir=b.receive_dir)
+        a2.app.start()
+        b2.app.start()
+        self.link(a2, b2)
+
+        self.assertTrue(a2.app.resume_transfer(transfer_id))
+        self.wait_completed(a2, transfer_id)
+        self.wait_completed(b2, transfer_id)
+
+        record = self.detail(b2, transfer_id)
+        destination = b2.receive_dir / transfer_id / record.files[0].final_name
+        self.assertEqual(destination.read_bytes(), payload)
 
 
 if __name__ == "__main__":

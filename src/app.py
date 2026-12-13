@@ -7,10 +7,11 @@ from dataclasses import dataclass
 from src.network.discovery import DiscoveryService
 from src.network.listener import PortUnavailable, TcpListener
 from src.network.protocol import PROTOCOL_VERSION, send_message
-from src.storage import open_storage
+from src.storage import TransferSessionDetail, open_storage
 from src.storage.errors import StorageError
 from src.transfer.receiver import Receiver
-from src.transfer.sender import Sender
+from src.transfer.sender import Sender, SenderCancelled
+from src.transfer.state import FileState, SessionState
 
 
 class ApplicationError(Exception):
@@ -46,7 +47,7 @@ def _resolve_device_name(override):
 
 
 class Application:
-    APPROVAL_TIMEOUT = 20
+    APPROVAL_TIMEOUT = 15
     POLL_INTERVAL = 1.0
 
     def __init__(
@@ -81,6 +82,7 @@ class Application:
         self._active_transfer_id = None
         self._outgoing_socket = None
         self._pending = None
+        self._control = None
         self._last_error = None
 
         self._subscribers = []
@@ -97,6 +99,7 @@ class Application:
         discovery = None
         try:
             device_id = storage.initialize_device_id()
+            self._reconcile_startup(storage, device_id)
             name = _resolve_device_name(self._device_name)
             with self._lock:
                 self._storage = storage
@@ -154,6 +157,7 @@ class Application:
                 pending["event"].set()
             conn = self._active_conn
             sock = self._outgoing_socket
+            control = self._control
             stop_event = self._stop_event
             poller = self._poller_thread
             worker = self._worker_thread
@@ -161,6 +165,12 @@ class Application:
             discovery = self._discovery
             storage = self._storage
 
+        if control is not None:
+            control["cancel_event"].set()
+            decision = control.get("decision")
+            if decision is not None:
+                decision["value"] = "cancel"
+                decision["event"].set()
         self._close_quietly(conn)
         self._close_quietly(sock)
         stop_event.set()
@@ -195,6 +205,7 @@ class Application:
             self._outgoing_socket = None
             self._active_direction = None
             self._pending = None
+            self._control = None
 
     @staticmethod
     def _close_quietly(sock):
@@ -204,6 +215,34 @@ class Application:
             sock.close()
         except Exception:
             pass
+
+    def _reconcile_startup(self, storage, device_id):
+        now = self._now_ns()
+        try:
+            sessions = storage.get_sessions_by_state(
+                SessionState.Transferring, local_device_id=device_id
+            )
+        except StorageError:
+            return
+        for detail in sessions:
+            transfer_id = detail.transfer.transfer_id
+            try:
+                storage.update_session_state(
+                    transfer_id, SessionState.Interrupted, updated_at_ns=now
+                )
+            except StorageError:
+                continue
+            for record in detail.files:
+                # Only Transferring has a legal edge to Interrupted; a Verifying
+                # file stays put and is re-verified when the session resumes.
+                if record.file_state != FileState.Transferring:
+                    continue
+                try:
+                    storage.update_file_state(
+                        record.file_id, FileState.Interrupted, updated_at_ns=now
+                    )
+                except StorageError:
+                    pass
 
     def is_busy(self):
         with self._lock:
@@ -237,6 +276,7 @@ class Application:
     def send_files(self, device_id, paths):
         with self._lock:
             running = self._running
+            self._last_error = None
         if not running:
             raise NotRunningError("application is not running")
 
@@ -256,7 +296,7 @@ class Application:
         port = peer["tcp_port"]
         worker = threading.Thread(
             target=self._send_worker,
-            args=(device_id, host, port, paths),
+            args=(device_id, host, port, paths, None, peer.get("device_name")),
             daemon=True,
         )
         with self._lock:
@@ -267,26 +307,124 @@ class Application:
             self._release("outgoing")
             raise
 
-    def _send_worker(self, device_id, host, port, paths):
+    def resume_transfer(self, transfer_id, file_id=None):
         with self._lock:
-            self._active_transfer_id = None
+            running = self._running
+            storage = self._storage
+        if not running:
+            raise NotRunningError("application is not running")
+        try:
+            detail = storage.get_transfer_session(transfer_id)
+        except StorageError as exc:
+            raise ApplicationError("unknown transfer: " + str(transfer_id)) from exc
+
+        transfer = detail.transfer
+        if transfer.direction != "outgoing":
+            # An incoming session resumes when the sender reconnects; the
+            # receiver cannot open that connection itself.
+            return False
+        if transfer.session_state not in (
+            SessionState.Paused,
+            SessionState.Interrupted,
+            SessionState.Failed,
+        ):
+            raise ApplicationError(
+                "transfer is not resumable: " + transfer.session_state.value
+            )
+
+        if file_id is not None:
+            selected = [f for f in detail.files if f.file_id == file_id]
+            if not selected:
+                raise ApplicationError("file not in transfer: " + str(file_id))
+            # Resuming one file would still let the sender complete the session,
+            # so require the other files to be finished first.
+            if any(
+                f.file_id != file_id and f.file_state != FileState.Completed
+                for f in detail.files
+            ):
+                raise ApplicationError(
+                    "resume the whole session; other files are still resumable"
+                )
+            detail = TransferSessionDetail(transfer=transfer, files=selected)
+
+        peer_id = transfer.peer_device_id
+        peers = self._peers_snapshot() or []
+        peer = next((p for p in peers if p["device_id"] == peer_id), None)
+        if peer is None or not peer.get("online"):
+            raise PeerUnavailableError("peer unavailable: " + str(peer_id))
+
+        if not self._claim("outgoing"):
+            raise BusyError("a transfer session is already active")
+
+        worker = threading.Thread(
+            target=self._send_worker,
+            args=(
+                peer_id,
+                peer["ip"],
+                peer["tcp_port"],
+                None,
+                detail,
+                peer.get("device_name"),
+            ),
+            daemon=True,
+        )
+        with self._lock:
+            self._worker_thread = worker
+        try:
+            worker.start()
+        except BaseException:
+            self._release("outgoing")
+            raise
+        return True
+
+    def _send_worker(
+        self, device_id, host, port, paths, resume=None, receiver_device_name=None
+    ):
+        with self._lock:
+            self._active_transfer_id = (
+                resume.transfer.transfer_id if resume is not None else None
+            )
             self._poller_session = None
         storage = None
-        transfer_id = None
+        transfer_id = resume.transfer.transfer_id if resume is not None else None
         error = None
+        cancelled = False
         try:
             storage = open_storage(self._db_path)
             sender = Sender(storage, device_id=self._device_id, connect=self._connect)
-            result = sender.send(host, port, paths, receiver_device_id=device_id)
+
+            def on_session_started(new_transfer_id):
+                with self._lock:
+                    self._active_transfer_id = new_transfer_id
+                    self._last_error = None
+
+            result = sender.send(
+                host,
+                port,
+                paths,
+                receiver_device_id=device_id,
+                resume=resume,
+                receiver_device_name=receiver_device_name,
+                on_session_started=on_session_started,
+            )
             transfer_id = result.transfer_id
             with self._lock:
                 self._active_transfer_id = transfer_id
                 self._last_error = None
+        except SenderCancelled as exc:
+            cancelled = True
+            transfer_id = exc.transfer_id
+            with self._lock:
+                self._last_error = None
+                if resume is None:
+                    self._active_transfer_id = None
         except Exception as exc:
             transfer_id = getattr(exc, "transfer_id", None)
             error = "{}: {}".format(type(exc).__name__, exc)
             with self._lock:
                 self._last_error = error
+                if resume is None:
+                    self._active_transfer_id = None
         finally:
             if storage is not None:
                 try:
@@ -301,6 +439,7 @@ class Application:
                 {
                     "transfer_id": transfer_id,
                     "direction": "outgoing",
+                    "status": {"session_state": "Cancelled"} if cancelled else None,
                     "error": error,
                 },
             )
@@ -315,7 +454,9 @@ class Application:
         with self._lock:
             running = self._running
         if not running:
-            transfer_id = header.get("transfer_id") if isinstance(header, dict) else None
+            transfer_id = (
+                header.get("transfer_id") if isinstance(header, dict) else None
+            )
             if isinstance(transfer_id, str) and transfer_id:
                 try:
                     send_message(
@@ -331,6 +472,9 @@ class Application:
                     pass
             self._close_quietly(conn)
             return
+
+        with self._lock:
+            self._last_error = None
 
         if not self._claim("incoming"):
             transfer_id = header.get("transfer_id")
@@ -350,8 +494,15 @@ class Application:
             return
 
         transfer_id = header.get("transfer_id")
+        control = {
+            "cancel_event": threading.Event(),
+            "decision": {"event": threading.Event(), "value": None},
+        }
+        with self._lock:
+            self._control = control
         storage = None
         summary = None
+        error = None
         try:
             storage = open_storage(self._db_path)
             receiver = Receiver(
@@ -361,19 +512,26 @@ class Application:
                 approve=self._approve,
                 on_name_conflict=lambda file, dest: "rename",
                 now_ns=self._now_ns,
+                control=control,
+                peer_name=lambda sender_id: next(
+                    (
+                        p.get("device_name")
+                        for p in (self._peers_snapshot() or [])
+                        if p["device_id"] == sender_id
+                    ),
+                    None,
+                ),
             )
             with self._lock:
                 self._active_conn = conn
                 self._active_transfer_id = transfer_id
-            receiver.on_offer(header, conn)
-        except Exception:
-            pass
+            error = receiver.on_offer(header, conn)
+        except Exception as exc:
+            error = exc
         finally:
             if storage is not None:
                 try:
-                    summary = self._summarize(
-                        storage.get_transfer_session(transfer_id)
-                    )
+                    summary = self._summarize(storage.get_transfer_session(transfer_id))
                 except StorageError:
                     summary = None
                 try:
@@ -390,6 +548,9 @@ class Application:
                     "transfer_id": transfer_id,
                     "direction": "incoming",
                     "status": summary,
+                    "error": None
+                    if error is None
+                    else "{}: {}".format(type(error).__name__, error),
                 },
             )
 
@@ -441,13 +602,63 @@ class Application:
             pending["event"].set()
             return True
 
+    def cancel_transfer(self):
+        with self._lock:
+            if self._active_direction is None or self._active_direction != "incoming":
+                return False
+            pending = self._pending
+            control = self._control
+            if pending is not None:
+                pending["decision"] = False
+                pending["event"].set()
+                return True
+        if control is None:
+            return False
+        control["cancel_event"].set()
+        decision = control.get("decision")
+        if decision is not None:
+            decision["value"] = "cancel"
+            decision["event"].set()
+        return True
+
+    def retry_file(self):
+        return self._request_decision("retry")
+
+    def skip_file(self):
+        return self._request_decision("skip")
+
+    def _request_decision(self, value):
+        with self._lock:
+            direction = self._active_direction
+            transfer_id = self._active_transfer_id
+            control = self._control
+            started = self._storage is not None
+        if direction != "incoming" or transfer_id is None or control is None:
+            return False
+        if not started:
+            return False
+        try:
+            storage = open_storage(self._db_path)
+            try:
+                detail = storage.get_transfer_session(transfer_id)
+            finally:
+                storage.close()
+        except StorageError:
+            return False
+        if not any(f.file_state == FileState.Failed for f in detail.files):
+            return False
+        decision = control["decision"]
+        decision["value"] = value
+        decision["event"].set()
+        return True
+
     def get_transfer_status(self):
         with self._lock:
             direction = self._active_direction
             transfer_id = self._active_transfer_id
             pending = self._pending
             last_error = self._last_error
-            storage = self._storage
+            started = self._storage is not None
 
         pending_offer = None
         if pending is not None:
@@ -458,9 +669,13 @@ class Application:
             }
 
         session = None
-        if storage is not None and transfer_id:
+        if started and transfer_id:
             try:
-                session = self._summarize(storage.get_transfer_session(transfer_id))
+                storage = open_storage(self._db_path)
+                try:
+                    session = self._summarize(storage.get_transfer_session(transfer_id))
+                finally:
+                    storage.close()
             except StorageError:
                 session = None
 
@@ -475,10 +690,29 @@ class Application:
 
     def get_transfer_history(self, *, direction=None, limit=None):
         with self._lock:
-            storage = self._storage
-        if storage is None:
+            started = self._storage is not None
+        if not started:
             return []
-        return storage.list_transfer_history(direction=direction, limit=limit)
+        storage = open_storage(self._db_path)
+        try:
+            return storage.list_transfer_history(direction=direction, limit=limit)
+        finally:
+            storage.close()
+
+    def get_resumable_sessions(self):
+        with self._lock:
+            started = self._storage is not None
+            device_id = self._device_id
+        if not started:
+            return []
+        storage = open_storage(self._db_path)
+        try:
+            return [
+                self._summarize(detail)
+                for detail in storage.get_resumable_sessions(local_device_id=device_id)
+            ]
+        finally:
+            storage.close()
 
     def subscribe_events(self, callback):
         with self._lock:
@@ -514,6 +748,8 @@ class Application:
         with self._lock:
             if self._active_direction == direction:
                 self._active_direction = None
+            if self._active_direction is None:
+                self._control = None
 
     def _poll_loop(self):
         storage = None
@@ -530,9 +766,7 @@ class Application:
                 if not transfer_id:
                     continue
                 try:
-                    summary = self._summarize(
-                        storage.get_transfer_session(transfer_id)
-                    )
+                    summary = self._summarize(storage.get_transfer_session(transfer_id))
                 except StorageError:
                     continue
                 if summary != self._poller_session:

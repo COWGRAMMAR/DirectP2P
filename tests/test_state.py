@@ -7,7 +7,9 @@ from src.transfer.state import (
     SessionState,
     StateTransitionError,
     file_transition,
+    file_transition_allowed,
     session_transition,
+    session_transition_allowed,
 )
 
 
@@ -109,6 +111,16 @@ class StateModelTests(unittest.TestCase):
                 SessionEvent.Cancel,
                 SessionState.Cancelled,
             ),
+            (
+                SessionState.AwaitingApproval,
+                SessionEvent.Interrupt,
+                SessionState.Interrupted,
+            ),
+            (
+                SessionState.AwaitingApproval,
+                SessionEvent.FileFailed,
+                SessionState.Failed,
+            ),
             (SessionState.Transferring, SessionEvent.Pause, SessionState.Paused),
             (
                 SessionState.Transferring,
@@ -147,6 +159,7 @@ class StateModelTests(unittest.TestCase):
             (FileState.Pending, FileEvent.Start, FileState.Transferring),
             (FileState.Pending, FileEvent.Skip, FileState.Skipped),
             (FileState.Pending, FileEvent.Cancel, FileState.Cancelled),
+            (FileState.Pending, FileEvent.Interrupt, FileState.Interrupted),
             (FileState.Transferring, FileEvent.Pause, FileState.Paused),
             (FileState.Transferring, FileEvent.Interrupt, FileState.Interrupted),
             (FileState.Transferring, FileEvent.AllBytesReceived, FileState.Verifying),
@@ -278,6 +291,28 @@ class StateModelTests(unittest.TestCase):
             FileState.Transferring,
         )
 
+    def test_retry_without_mismatch_rejects_nonzero_offset(self):
+        values = conditions(offset=4096)
+        del values["sha256_mismatch"]
+        with self.assertRaises(StateTransitionError):
+            file_transition(FileState.Failed, FileEvent.Retry, **values)
+
+    def test_retry_with_mismatch_requires_offset_zero(self):
+        with self.assertRaises(StateTransitionError):
+            file_transition(
+                FileState.Failed,
+                FileEvent.Retry,
+                **conditions(sha256_mismatch=True, offset=4096),
+            )
+        self.assertEqual(
+            file_transition(
+                FileState.Failed,
+                FileEvent.Retry,
+                **conditions(sha256_mismatch=True, offset=0),
+            ),
+            FileState.Transferring,
+        )
+
     def test_resume_unavailable_keeps_interrupted(self):
         self.assertEqual(
             session_transition(
@@ -343,6 +378,30 @@ class StateModelTests(unittest.TestCase):
             with self.subTest(state=state):
                 with self.assertRaises(StateTransitionError):
                     file_transition(state, FileEvent.Cancel, **conditions())
+
+    def test_transition_allowed_predicates(self):
+        self.assertTrue(
+            session_transition_allowed(
+                SessionState.AwaitingApproval, SessionState.Transferring
+            )
+        )
+        self.assertTrue(
+            file_transition_allowed(FileState.Interrupted, FileState.Interrupted)
+        )
+        self.assertFalse(
+            session_transition_allowed(
+                SessionState.Completed, SessionState.Transferring
+            )
+        )
+        self.assertFalse(
+            file_transition_allowed(FileState.Completed, FileState.Transferring)
+        )
+
+    def test_transition_allowed_rejects_unknown_types(self):
+        self.assertFalse(file_transition_allowed("Pending", FileState.Transferring))
+        self.assertFalse(
+            session_transition_allowed(SessionState.AwaitingApproval, "Transferring")
+        )
 
     def test_unknown_state_or_event_rejected(self):
         with self.assertRaises(StateTransitionError):

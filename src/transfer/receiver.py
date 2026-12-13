@@ -2,17 +2,19 @@ import os
 import socket
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 from src.file_integrity import sha256_file
 from src.network.protocol import (
     PROTOCOL_VERSION,
+    RESUME_TIMEOUT,
     ProtocolError,
     recv_message,
     send_message,
 )
-from src.storage.errors import StorageError
+from src.storage.errors import StorageError, StorageNotFoundError
 from src.storage.models import TransferFileRecord, TransferRecord
 from src.transfer.state import (
     FileEvent,
@@ -106,6 +108,8 @@ class Receiver:
         on_name_conflict=None,
         part_writer=None,
         now_ns=time.time_ns,
+        control=None,
+        peer_name=None,
     ):
         self._storage = storage
         self._device_id = device_id
@@ -135,8 +139,35 @@ class Receiver:
 
         self._part_writer = part_writer
         self._now_ns = now_ns
+        self._peer_name = peer_name
+        if control is None:
+            control = {
+                "cancel_event": threading.Event(),
+                "pause_event": threading.Event(),
+                "decision": {"event": threading.Event(), "value": None},
+            }
+        self._control = control
         self._lock = threading.Lock()
         self._active = False
+
+    def _check_cancel(self):
+        return self._control["cancel_event"].is_set()
+
+    def _check_pause(self):
+        event = self._control.get("pause_event")
+        return bool(event and event.is_set())
+
+    def _file_state(self, file_id):
+        return self._storage.get_transfer_file(file_id).file_state
+
+    def _session_state(self, transfer_id):
+        return self._storage.get_transfer_session(transfer_id).transfer.session_state
+
+    def _next_file_state(self, file_id, event, **conditions):
+        return file_transition(self._file_state(file_id), event, **conditions)
+
+    def _next_session_state(self, transfer_id, event, **conditions):
+        return session_transition(self._session_state(transfer_id), event, **conditions)
 
     # Session busy claim: one lock guards both is_busy and on_offer.
 
@@ -157,19 +188,21 @@ class Receiver:
 
     def on_offer(self, header, conn):
         claimed = False
+        error = None
         try:
             claimed = self._claim()
             if not claimed:
                 self._reject(conn, _transfer_id(header), "BUSY")
-                return
+                return None
             self._serve(header, conn)
-        except Exception:
-            # Never raise into the listener thread; a broken session must not kill it.
-            pass
+        except Exception as exc:
+            # Never raise into the listener thread; report the error to the caller.
+            error = exc
         finally:
             if claimed:
                 self._release()
             self._close(conn)
+        return error
 
     def _serve(self, header, conn):
         local = self._device_id
@@ -182,6 +215,18 @@ class Receiver:
             return
 
         session_dir = self._base_dir / offer.transfer_id
+        if not _is_inside(session_dir, self._base_dir):
+            self._reject(conn, offer.transfer_id, "INVALID_OFFER")
+            return
+
+        try:
+            existing = self._storage.get_transfer_session(offer.transfer_id)
+        except StorageNotFoundError:
+            existing = None
+        if existing is not None:
+            self._serve_resume(conn, offer, existing, session_dir)
+            return
+
         try:
             policies = self._resolve_conflicts(offer, session_dir)
         except _SkipOffer:
@@ -193,6 +238,7 @@ class Receiver:
         except Exception:
             approved = False
         if not approved:
+            self._record_rejected(offer, local)
             self._reject(conn, offer.transfer_id, "REJECTED")
             return
 
@@ -209,7 +255,7 @@ class Receiver:
             return
 
         try:
-            self._persist(offer, session_dir)
+            self._persist(offer)
         except (StorageError, OSError):
             self._fail_session_if_created(offer.transfer_id)
             self._reject(conn, offer.transfer_id, "RECEIVER_ERROR")
@@ -218,12 +264,46 @@ class Receiver:
         self._accept(conn, offer.transfer_id)
         self._receive_files(conn, offer, session_dir, policies)
 
+    def _serve_resume(self, conn, offer, existing, session_dir):
+        transfer = existing.transfer
+        if (
+            transfer.direction != "incoming"
+            or transfer.peer_device_id != offer.sender_device_id
+            or transfer.local_device_id != offer.receiver_device_id
+            or transfer.session_state
+            in (SessionState.Completed, SessionState.Cancelled, SessionState.Rejected)
+        ):
+            self._reject(conn, offer.transfer_id, "SESSION_MISMATCH")
+            return
+        stored = {record.file_id: record for record in existing.files}
+        for f in offer.files:
+            record = stored.get(f.file_id)
+            if (
+                record is None
+                or record.size_bytes != f.size
+                or record.sha256_expected != f.sha256
+            ):
+                self._reject(conn, offer.transfer_id, "SESSION_MISMATCH")
+                return
+        if transfer.session_dir:
+            session_dir = Path(transfer.session_dir)
+        if not _is_inside(session_dir, self._base_dir):
+            self._reject(conn, offer.transfer_id, "INVALID_OFFER")
+            return
+        self._resume_session_state(offer.transfer_id)
+        self._accept(conn, offer.transfer_id)
+        self._receive_files(conn, offer, session_dir, {}, resume=True)
+
     def _parse_offer(self, header, local):
         if not isinstance(header, dict) or header.get("type") != "OFFER":
             raise OfferValidationError("not an OFFER")
         transfer_id = header.get("transfer_id")
         if not isinstance(transfer_id, str) or not transfer_id:
             raise OfferValidationError("invalid transfer_id")
+        try:
+            transfer_id = str(uuid.UUID(transfer_id))
+        except ValueError:
+            raise OfferValidationError("invalid transfer_id") from None
         if header.get("receiver_device_id") != local:
             raise OfferValidationError("receiver does not match local device")
         sender = header.get("sender_device_id")
@@ -239,7 +319,13 @@ class Receiver:
             if not isinstance(item, dict):
                 raise OfferValidationError("invalid file entry")
             file_id = item.get("file_id")
-            if not isinstance(file_id, str) or not file_id or file_id in seen:
+            if not isinstance(file_id, str) or not file_id:
+                raise OfferValidationError("file_id missing or duplicated")
+            try:
+                file_id = str(uuid.UUID(file_id))
+            except ValueError:
+                raise OfferValidationError("invalid file_id") from None
+            if file_id in seen:
                 raise OfferValidationError("file_id missing or duplicated")
             name = item.get("name")
             size = item.get("size")
@@ -268,30 +354,14 @@ class Receiver:
             policies[f.file_id] = "overwrite" if policy == "overwrite" else "rename"
         return policies
 
-    def _create_session(self, offer, local, session_dir):
-        now = self._now_ns()
-        self._storage.create_transfer_session(
-            TransferRecord(
-                transfer_id=offer.transfer_id,
-                local_device_id=local,
-                peer_device_id=offer.sender_device_id,
-                peer_device_name=offer.sender_device_id,
-                direction="incoming",
-                session_state=SessionState.AwaitingApproval,
-                created_at_ns=now,
-                updated_at_ns=now,
-                session_dir=str(session_dir),
-            )
-        )
-
-    def _persist(self, offer, session_dir):
-        now = self._now_ns()
-        session_transition(SessionState.AwaitingApproval, SessionEvent.Accept)
-        self._storage.update_session_state(
-            offer.transfer_id, SessionState.Transferring, updated_at_ns=now
-        )
+    def _file_records(self, offer, session_dir, now):
         records = []
         for index, f in enumerate(offer.files):
+            part_path = (
+                str(session_dir / (f.file_id + ".part"))
+                if session_dir is not None
+                else None
+            )
             records.append(
                 TransferFileRecord(
                     file_id=f.file_id,
@@ -307,49 +377,281 @@ class Receiver:
                     mtime_ns=None,
                     source_path=None,
                     destination_path=None,
-                    part_path=str(session_dir / (f.file_id + ".part")),
+                    part_path=part_path,
                     created_at_ns=now,
                     updated_at_ns=now,
                 )
             )
-        self._storage.add_transfer_files(offer.transfer_id, records)
+        return records
 
-    def _receive_files(self, conn, offer, session_dir, policies):
-        for f in offer.files:
-            part_path = session_dir / (f.file_id + ".part")
-            if not self._receive_one(
-                conn, offer.transfer_id, f, part_path, session_dir, policies
-            ):
-                return
+    def _resolve_peer_name(self, sender_id):
+        if self._peer_name is None:
+            return sender_id
         try:
-            session_transition(SessionState.Transferring, SessionEvent.QueueComplete)
-            now = self._now_ns()
+            name = self._peer_name(sender_id)
+        except Exception:
+            return sender_id
+        return name or sender_id
+
+    def _create_session(self, offer, local, session_dir):
+        now = self._now_ns()
+        self._storage.create_transfer_with_files(
+            TransferRecord(
+                transfer_id=offer.transfer_id,
+                local_device_id=local,
+                peer_device_id=offer.sender_device_id,
+                peer_device_name=self._resolve_peer_name(offer.sender_device_id),
+                direction="incoming",
+                session_state=SessionState.AwaitingApproval,
+                created_at_ns=now,
+                updated_at_ns=now,
+                session_dir=str(session_dir),
+            ),
+            self._file_records(offer, session_dir, now),
+        )
+
+    def _record_rejected(self, offer, local):
+        now = self._now_ns()
+        try:
+            self._storage.create_transfer_with_files(
+                TransferRecord(
+                    transfer_id=offer.transfer_id,
+                    local_device_id=local,
+                    peer_device_id=offer.sender_device_id,
+                    peer_device_name=self._resolve_peer_name(offer.sender_device_id),
+                    direction="incoming",
+                    session_state=SessionState.AwaitingApproval,
+                    created_at_ns=now,
+                    updated_at_ns=now,
+                ),
+                self._file_records(offer, None, now),
+            )
             self._storage.update_session_state(
                 offer.transfer_id,
-                SessionState.Completed,
+                SessionState.Rejected,
                 updated_at_ns=now,
                 completed_at_ns=now,
             )
-        except (StateTransitionError, StorageError):
+        except StorageError:
             pass
+
+    def _persist(self, offer):
+        now = self._now_ns()
+        self._storage.update_session_state(
+            offer.transfer_id,
+            self._next_session_state(offer.transfer_id, SessionEvent.Accept),
+            updated_at_ns=now,
+        )
+
+    def _receive_files(self, conn, offer, session_dir, policies, resume=False):
+        blocked = False
+        for f in offer.files:
+            part_path = session_dir / (f.file_id + ".part")
+            if resume:
+                # A file the sender already finished is not requested again.
+                if self._file_state(f.file_id) == FileState.Completed:
+                    continue
+                result = self._resume_one(
+                    conn, offer.transfer_id, f, part_path, session_dir, policies
+                )
+                if result in ("cancel", "interrupted"):
+                    return
+                if result != "completed":
+                    blocked = True
+                continue
+            result = self._receive_one(
+                conn, offer.transfer_id, f, part_path, session_dir, policies
+            )
+            while result == "failed":
+                result = self._await_decision(
+                    conn, offer.transfer_id, f, part_path, session_dir, policies
+                )
+            if result in ("cancel", "interrupted"):
+                return
+        if blocked:
+            if self._session_state(offer.transfer_id) == SessionState.Transferring:
+                try:
+                    next_state = self._next_session_state(
+                        offer.transfer_id, SessionEvent.Interrupt
+                    )
+                except StateTransitionError:
+                    return
+                self._storage.update_session_state(
+                    offer.transfer_id, next_state, updated_at_ns=self._now_ns()
+                )
+            return
+        now = self._now_ns()
+        self._storage.update_session_state(
+            offer.transfer_id,
+            self._next_session_state(offer.transfer_id, SessionEvent.QueueComplete),
+            updated_at_ns=now,
+            completed_at_ns=now,
+        )
+
+    def _resume_one(self, conn, transfer_id, f, part_path, session_dir, policies):
+        file_id = f.file_id
+        offset = self._storage.get_latest_checkpoint(file_id).offset_bytes
+        accepted = self._negotiate_resume(conn, transfer_id, f, offset)
+        if accepted is None:
+            self._interrupt(transfer_id, file_id)
+            return "interrupted"
+        if accepted is False:
+            self._resume_unavailable(transfer_id, file_id)
+            return "rejected"
+        self._resume_file_state(transfer_id, file_id, accepted)
+
+        try:
+            writer = self._part_writer(part_path, f.size, file_id)
+        except Exception:
+            self._fail(transfer_id, file_id)
+            self._send_file_failed(conn, transfer_id, file_id, "FILE_ERROR")
+            return "failed"
+
+        result = self._receive_chunks(conn, transfer_id, f, writer)
+        if result == "failed":
+            self._send_file_failed(
+                conn, transfer_id, file_id, self._failure_reason(file_id)
+            )
+            return "failed"
+        if result is not None:
+            return result
+
+        writer.close()
+        if self._verify_and_finalize(
+            conn, transfer_id, f, part_path, session_dir, policies
+        ):
+            return "completed"
+        if self._file_state(file_id) == FileState.Interrupted:
+            return "interrupted"
+        self._send_file_failed(
+            conn, transfer_id, file_id, self._failure_reason(file_id)
+        )
+        return "failed"
+
+    def _resume_file_state(self, transfer_id, file_id, offset):
+        state = self._file_state(file_id)
+        if state == FileState.Paused:
+            event, conditions = FileEvent.Resume, {"resume_negotiated": True}
+        elif state == FileState.Interrupted:
+            event, conditions = (
+                FileEvent.Resume,
+                {
+                    "peer_available": True,
+                    "source_valid": True,
+                    "offset_agreed": True,
+                },
+            )
+        elif state == FileState.Failed:
+            event, conditions = (
+                FileEvent.Retry,
+                {
+                    "source_valid": True,
+                    "checkpoint_valid": True,
+                    "resume_negotiated": True,
+                    "offset": offset,
+                },
+            )
+            if offset > 0:
+                conditions["sha256_mismatch"] = False
+        elif state == FileState.Pending:
+            event, conditions = (
+                FileEvent.Start,
+                {
+                    "session_active": True,
+                    "source_valid": True,
+                },
+            )
+        else:
+            return
+        try:
+            next_state = self._next_file_state(file_id, event, **conditions)
+        except StateTransitionError:
+            return
+        self._storage.update_file_state(
+            file_id, next_state, updated_at_ns=self._now_ns()
+        )
+
+    def _resume_session_state(self, transfer_id):
+        state = self._session_state(transfer_id)
+        if state == SessionState.Transferring:
+            return
+        if state == SessionState.Paused:
+            event, conditions = SessionEvent.Resume, {"resume_negotiated": True}
+        elif state == SessionState.Interrupted:
+            event, conditions = (
+                SessionEvent.Resume,
+                {
+                    "peer_available": True,
+                    "resume_negotiated": True,
+                },
+            )
+        elif state == SessionState.Failed:
+            event, conditions = SessionEvent.Retry, {}
+        elif state == SessionState.AwaitingApproval:
+            event, conditions = SessionEvent.Accept, {}
+        else:
+            return
+        try:
+            next_state = self._next_session_state(transfer_id, event, **conditions)
+        except StateTransitionError:
+            return
+        self._storage.update_session_state(
+            transfer_id, next_state, updated_at_ns=self._now_ns()
+        )
+
+    def _resume_unavailable(self, transfer_id, file_id):
+        try:
+            next_state = self._next_file_state(file_id, FileEvent.ResumeUnavailable)
+        except StateTransitionError:
+            return
+        self._storage.update_file_state(
+            file_id, next_state, updated_at_ns=self._now_ns()
+        )
 
     def _receive_one(self, conn, transfer_id, f, part_path, session_dir, policies):
         file_id = f.file_id
         try:
-            file_transition(
-                FileState.Pending,
-                FileEvent.Start,
-                session_active=True,
-                source_valid=True,
-            )
             self._storage.update_file_state(
-                file_id, FileState.Transferring, updated_at_ns=self._now_ns()
+                file_id,
+                self._next_file_state(
+                    file_id,
+                    FileEvent.Start,
+                    session_active=self._session_state(transfer_id)
+                    == SessionState.Transferring,
+                    source_valid=True,
+                ),
+                updated_at_ns=self._now_ns(),
             )
             writer = self._part_writer(part_path, f.size, file_id)
         except Exception:
             self._fail(transfer_id, file_id)
-            return False
+            self._send_file_failed(conn, transfer_id, file_id, "FILE_ERROR")
+            return "failed"
 
+        result = self._receive_chunks(conn, transfer_id, f, writer)
+        if result == "failed":
+            self._send_file_failed(
+                conn, transfer_id, file_id, self._failure_reason(file_id)
+            )
+            return "failed"
+        if result is not None:
+            return result
+
+        writer.close()
+        if self._verify_and_finalize(
+            conn, transfer_id, f, part_path, session_dir, policies
+        ):
+            return "completed"
+        if self._file_state(file_id) == FileState.Interrupted:
+            return "interrupted"
+        self._send_file_failed(
+            conn, transfer_id, file_id, self._failure_reason(file_id)
+        )
+        return "failed"
+
+    def _receive_chunks(self, conn, transfer_id, f, writer):
+        file_id = f.file_id
+        cancelled = False
         try:
             while True:
                 header, payload = recv_message(conn)
@@ -378,27 +680,35 @@ class Receiver:
 
                 offset = header["offset"]
                 end = offset + len(payload)
+                wrote = False
 
                 if not payload:
-                    if offset == writer.offset == f.size:
-                        self._send_ack(conn, transfer_id, file_id, offset)
-                        continue
-                    raise ProtocolViolation("empty payload before end of file")
+                    if offset != writer.offset or offset != f.size:
+                        raise ProtocolViolation("empty payload before end of file")
+                elif end > writer.offset:
+                    if offset != writer.offset:
+                        raise ProtocolViolation("chunk offset leaves a gap or overlaps")
+                    try:
+                        writer.write_chunk(offset, payload)
+                    except Exception:
+                        writer.close()
+                        self._fail(transfer_id, file_id)
+                        return "failed"
+                    wrote = True
 
-                if end <= writer.offset:
-                    self._send_ack(conn, transfer_id, file_id, offset)
+                if wrote and self._check_pause():
+                    outcome = self._pause(conn, transfer_id, f, writer)
+                    if outcome == "cancel":
+                        cancelled = True
+                        break
+                    if outcome == "interrupted":
+                        writer.close()
+                        return "interrupted"
                     continue
 
-                if offset != writer.offset:
-                    raise ProtocolViolation("chunk offset leaves a gap or overlaps")
-
-                try:
-                    writer.write_chunk(offset, payload)
-                except Exception:
-                    writer.close()
-                    self._fail(transfer_id, file_id)
-                    return False
-                self._send_ack(conn, transfer_id, file_id, offset)
+                if not self._send_ack(conn, transfer_id, file_id, offset):
+                    cancelled = True
+                    break
         except (
             ProtocolError,
             ProtocolViolation,
@@ -409,14 +719,258 @@ class Receiver:
         ):
             writer.close()
             self._interrupt(transfer_id, file_id)
-            return False
+            return "interrupted"
 
-        writer.close()
-        return self._verify_and_finalize(
-            conn, transfer_id, f, part_path, session_dir, policies
+        if cancelled:
+            writer.close()
+            self._cancel_session(transfer_id)
+            return "cancel"
+        return None
+
+    def _await_decision(self, conn, transfer_id, f, part_path, session_dir, policies):
+        file_id = f.file_id
+        decision = self._control["decision"]
+        while True:
+            if self._check_cancel():
+                self._send_cancel(conn, transfer_id)
+                self._cancel_session(transfer_id)
+                return "cancel"
+            if not decision["event"].wait(0.5):
+                continue
+            value = decision["value"]
+            decision["value"] = None
+            decision["event"].clear()
+
+            if value == "cancel":
+                self._send_cancel(conn, transfer_id)
+                self._cancel_session(transfer_id)
+                return "cancel"
+            if value == "skip":
+                return self._skip_file(conn, transfer_id, file_id, part_path)
+            if value == "retry":
+                result = self._retry_file(
+                    conn, transfer_id, f, part_path, session_dir, policies
+                )
+                if result != "pending":
+                    return result
+
+    def _skip_file(self, conn, transfer_id, file_id, part_path):
+        try:
+            os.remove(part_path)
+        except FileNotFoundError:
+            pass
+        now = self._now_ns()
+        try:
+            next_state = self._next_file_state(file_id, FileEvent.Skip)
+        except StateTransitionError:
+            pass
+        else:
+            self._storage.update_file_state(file_id, next_state, updated_at_ns=now)
+            self._storage.discard_file_partial(file_id, updated_at_ns=now)
+        self._send(
+            conn,
+            {
+                "type": "SKIP",
+                "protocol_version": PROTOCOL_VERSION,
+                "transfer_id": transfer_id,
+                "file_id": file_id,
+            },
+        )
+        try:
+            next_state = self._next_session_state(transfer_id, SessionEvent.Skip)
+        except StateTransitionError:
+            pass
+        else:
+            self._storage.update_session_state(
+                transfer_id, next_state, updated_at_ns=now
+            )
+        return "skip"
+
+    def _retry_file(self, conn, transfer_id, f, part_path, session_dir, policies):
+        file_id = f.file_id
+        record = self._storage.get_transfer_file(file_id)
+        sha_mismatch = record.last_error_code == "HASH_MISMATCH"
+        if sha_mismatch:
+            offset = 0
+        else:
+            offset = self._storage.get_latest_checkpoint(file_id).offset_bytes
+            # A missing or short .part cannot resume from a non-zero checkpoint.
+            if offset > 0 and (
+                not part_path.exists() or part_path.stat().st_size < offset
+            ):
+                return "pending"
+
+        now = self._now_ns()
+        self._storage.reset_file_for_retry(
+            file_id, updated_at_ns=now, reset_offset_bytes=offset
+        )
+        accepted = self._negotiate_resume(conn, transfer_id, f, offset)
+        if accepted is None:
+            return "interrupted"
+        if accepted is False:
+            return "pending"
+
+        next_state = self._next_file_state(
+            file_id,
+            FileEvent.Retry,
+            source_valid=True,
+            checkpoint_valid=True,
+            resume_negotiated=True,
+            offset=offset,
+            sha256_mismatch=sha_mismatch,
+        )
+        self._storage.update_file_state(
+            file_id, next_state, updated_at_ns=self._now_ns()
+        )
+        next_state = self._next_session_state(transfer_id, SessionEvent.Retry)
+        self._storage.update_session_state(
+            transfer_id, next_state, updated_at_ns=self._now_ns()
         )
 
-    def _verify_and_finalize(self, conn, transfer_id, f, part_path, session_dir, policies):
+        try:
+            writer = self._part_writer(part_path, f.size, file_id)
+        except Exception:
+            self._fail(transfer_id, file_id)
+            self._send_file_failed(conn, transfer_id, file_id, "FILE_ERROR")
+            return "failed"
+
+        result = self._receive_chunks(conn, transfer_id, f, writer)
+        if result == "failed":
+            self._send_file_failed(
+                conn, transfer_id, file_id, self._failure_reason(file_id)
+            )
+            return "failed"
+        if result is not None:
+            return result
+
+        writer.close()
+        if self._verify_and_finalize(
+            conn, transfer_id, f, part_path, session_dir, policies
+        ):
+            return "completed"
+        if self._file_state(file_id) == FileState.Interrupted:
+            return "interrupted"
+        self._send_file_failed(
+            conn, transfer_id, file_id, self._failure_reason(file_id)
+        )
+        return "failed"
+
+    def _negotiate_resume(self, conn, transfer_id, f, offset):
+        local = self._device_id or self._storage.get_device_id()
+        sender = self._storage.get_transfer_session(transfer_id).transfer.peer_device_id
+        self._send(
+            conn,
+            {
+                "type": "RESUME",
+                "protocol_version": PROTOCOL_VERSION,
+                "sender_device_id": sender,
+                "receiver_device_id": local,
+                "transfer_id": transfer_id,
+                "file_id": f.file_id,
+                "receiver_offset": offset,
+                "expected_sha256": f.sha256,
+            },
+        )
+        conn.settimeout(RESUME_TIMEOUT)
+        try:
+            header, _ = recv_message(conn)
+        except (ProtocolError, socket.timeout, ConnectionError, OSError):
+            return None
+        if header.get("type") not in ("RESUME_ACCEPT", "RESUME_REJECT") or (
+            header.get("transfer_id") != transfer_id
+            or header.get("file_id") != f.file_id
+        ):
+            raise ProtocolViolation("unexpected response to RESUME")
+        if header["type"] == "RESUME_REJECT":
+            return False
+        return header["offset"]
+
+    def _pause(self, conn, transfer_id, f, writer):
+        file_id = f.file_id
+        event = self._control.get("pause_event")
+        if event is not None:
+            event.clear()
+        self._send(
+            conn,
+            {
+                "type": "PAUSE",
+                "protocol_version": PROTOCOL_VERSION,
+                "transfer_id": transfer_id,
+            },
+        )
+        conn.settimeout(RESUME_TIMEOUT)
+        try:
+            header, _ = recv_message(conn)
+        except (ProtocolError, socket.timeout, ConnectionError, OSError):
+            header = None
+        checkpoint = self._storage.get_latest_checkpoint(file_id).offset_bytes
+        confirmed = (
+            header is not None
+            and header.get("type") == "PAUSE_ACK"
+            and header.get("transfer_id") == transfer_id
+            and header.get("file_id") == file_id
+            and header.get("offset") == writer.offset == checkpoint
+        )
+        now = self._now_ns()
+        if not confirmed:
+            self._interrupt(transfer_id, file_id)
+            return "interrupted"
+        self._storage.update_file_state(
+            file_id,
+            self._next_file_state(
+                file_id,
+                FileEvent.Pause,
+                chunk_finished=True,
+                pause_confirmed=True,
+            ),
+            updated_at_ns=now,
+        )
+        self._storage.update_session_state(
+            transfer_id,
+            self._next_session_state(transfer_id, SessionEvent.Pause),
+            updated_at_ns=now,
+        )
+
+        decision = self._control["decision"]
+        while True:
+            if self._check_cancel():
+                self._send_cancel(conn, transfer_id)
+                self._cancel_session(transfer_id)
+                return "cancel"
+            if not decision["event"].wait(0.5):
+                continue
+            value = decision["value"]
+            decision["value"] = None
+            decision["event"].clear()
+            if value == "cancel":
+                self._send_cancel(conn, transfer_id)
+                self._cancel_session(transfer_id)
+                return "cancel"
+            if value == "resume":
+                break
+
+        accepted = self._negotiate_resume(conn, transfer_id, f, writer.offset)
+        if accepted is None or accepted is False:
+            self._interrupt(transfer_id, file_id)
+            return "interrupted"
+        now = self._now_ns()
+        self._storage.update_file_state(
+            file_id,
+            self._next_file_state(file_id, FileEvent.Resume, resume_negotiated=True),
+            updated_at_ns=now,
+        )
+        self._storage.update_session_state(
+            transfer_id,
+            self._next_session_state(
+                transfer_id, SessionEvent.Resume, resume_negotiated=True
+            ),
+            updated_at_ns=now,
+        )
+        return "resumed"
+
+    def _verify_and_finalize(
+        self, conn, transfer_id, f, part_path, session_dir, policies
+    ):
         file_id = f.file_id
         try:
             actual_size = part_path.stat().st_size
@@ -428,9 +982,10 @@ class Receiver:
             return False
 
         try:
-            file_transition(FileState.Transferring, FileEvent.AllBytesReceived)
             self._storage.update_file_state(
-                file_id, FileState.Verifying, updated_at_ns=self._now_ns()
+                file_id,
+                self._next_file_state(file_id, FileEvent.AllBytesReceived),
+                updated_at_ns=self._now_ns(),
             )
         except (StateTransitionError, StorageError):
             self._fail(transfer_id, file_id)
@@ -461,6 +1016,11 @@ class Receiver:
 
         now = self._now_ns()
         try:
+            self._next_file_state(file_id, FileEvent.VerifySuccess)
+        except StateTransitionError:
+            self._fail_verifying(transfer_id, file_id)
+            return False
+        try:
             self._storage.mark_file_completed(
                 file_id,
                 final_name=destination.name,
@@ -489,74 +1049,115 @@ class Receiver:
                 return candidate
             counter += 1
 
-    # State writes: failures here never raise to the caller.
+    # State writes follow the persisted state; an illegal edge writes nothing.
 
     def _fail(self, transfer_id, file_id):
+        if self._file_state(file_id) == FileState.Verifying:
+            return self._fail_verifying(transfer_id, file_id)
         now = self._now_ns()
         try:
-            file_transition(FileState.Transferring, FileEvent.FileError)
-            self._storage.update_file_state(
-                file_id, FileState.Failed, updated_at_ns=now
-            )
-        except (StateTransitionError, StorageError):
+            next_state = self._next_file_state(file_id, FileEvent.FileError)
+        except StateTransitionError:
             pass
+        else:
+            self._storage.update_file_state(file_id, next_state, updated_at_ns=now)
         try:
-            session_transition(SessionState.Transferring, SessionEvent.FileFailed)
-            self._storage.update_session_state(
-                transfer_id, SessionState.Failed, updated_at_ns=now
-            )
-        except (StateTransitionError, StorageError):
+            next_state = self._next_session_state(transfer_id, SessionEvent.FileFailed)
+        except StateTransitionError:
             pass
+        else:
+            self._storage.update_session_state(
+                transfer_id, next_state, updated_at_ns=now
+            )
 
     def _fail_verifying(self, transfer_id, file_id, code=None, message=None):
         now = self._now_ns()
         try:
-            file_transition(FileState.Verifying, FileEvent.VerifyFailed)
+            next_state = self._next_file_state(file_id, FileEvent.VerifyFailed)
+        except StateTransitionError:
+            pass
+        else:
             self._storage.update_file_state(
                 file_id,
-                FileState.Failed,
+                next_state,
                 updated_at_ns=now,
                 error_code=code,
                 error_message=message,
             )
-        except (StateTransitionError, StorageError):
-            pass
         try:
-            session_transition(SessionState.Transferring, SessionEvent.FileFailed)
+            next_state = self._next_session_state(transfer_id, SessionEvent.FileFailed)
+        except StateTransitionError:
+            pass
+        else:
             self._storage.update_session_state(
                 transfer_id,
-                SessionState.Failed,
+                next_state,
                 updated_at_ns=now,
                 error_code=code,
                 error_message=message,
             )
-        except (StateTransitionError, StorageError):
-            pass
 
     def _interrupt(self, transfer_id, file_id):
         now = self._now_ns()
         try:
-            file_transition(FileState.Transferring, FileEvent.Interrupt)
-            self._storage.update_file_state(
-                file_id, FileState.Interrupted, updated_at_ns=now
-            )
-        except (StateTransitionError, StorageError):
+            next_state = self._next_file_state(file_id, FileEvent.Interrupt)
+        except StateTransitionError:
             pass
+        else:
+            self._storage.update_file_state(file_id, next_state, updated_at_ns=now)
         try:
-            session_transition(SessionState.Transferring, SessionEvent.Interrupt)
-            self._storage.update_session_state(
-                transfer_id, SessionState.Interrupted, updated_at_ns=now
-            )
-        except (StateTransitionError, StorageError):
+            next_state = self._next_session_state(transfer_id, SessionEvent.Interrupt)
+        except StateTransitionError:
             pass
+        else:
+            self._storage.update_session_state(
+                transfer_id, next_state, updated_at_ns=now
+            )
+
+    def _cancel_session(self, transfer_id):
+        now = self._now_ns()
+        for record in self._storage.get_files_by_transfer(transfer_id):
+            if record.file_state == FileState.Completed:
+                continue
+            if record.part_path:
+                try:
+                    os.remove(record.part_path)
+                except FileNotFoundError:
+                    pass
+            try:
+                next_state = file_transition(record.file_state, FileEvent.Cancel)
+            except StateTransitionError:
+                pass
+            else:
+                self._storage.update_file_state(
+                    record.file_id, next_state, updated_at_ns=now
+                )
+                self._storage.discard_file_partial(record.file_id, updated_at_ns=now)
+        try:
+            next_state = self._next_session_state(transfer_id, SessionEvent.Cancel)
+        except StateTransitionError:
+            pass
+        else:
+            self._storage.update_session_state(
+                transfer_id, next_state, updated_at_ns=now
+            )
+
+    def _failure_reason(self, file_id):
+        code = self._storage.get_transfer_file(file_id).last_error_code
+        if code == "HASH_MISMATCH":
+            return "HASH_MISMATCH"
+        if code in ("SOURCE_INVALID", "SOURCE_MISSING", "SOURCE_CHANGED"):
+            return "SOURCE_INVALID"
+        return "FILE_ERROR"
 
     def _fail_session_if_created(self, transfer_id):
         try:
-            self._storage.update_session_state(
-                transfer_id, SessionState.Failed, updated_at_ns=self._now_ns()
-            )
-        except StorageError:
-            pass
+            next_state = self._next_session_state(transfer_id, SessionEvent.FileFailed)
+        except StateTransitionError:
+            return
+        self._storage.update_session_state(
+            transfer_id, next_state, updated_at_ns=self._now_ns()
+        )
 
     def _send(self, conn, header, payload=b""):
         try:
@@ -586,6 +1187,9 @@ class Receiver:
         )
 
     def _send_ack(self, conn, transfer_id, file_id, offset):
+        if self._check_cancel():
+            self._send_cancel(conn, transfer_id)
+            return False
         self._send(
             conn,
             {
@@ -594,6 +1198,29 @@ class Receiver:
                 "transfer_id": transfer_id,
                 "file_id": file_id,
                 "offset": offset,
+            },
+        )
+        return True
+
+    def _send_cancel(self, conn, transfer_id):
+        self._send(
+            conn,
+            {
+                "type": "CANCEL",
+                "protocol_version": PROTOCOL_VERSION,
+                "transfer_id": transfer_id,
+            },
+        )
+
+    def _send_file_failed(self, conn, transfer_id, file_id, reason):
+        self._send(
+            conn,
+            {
+                "type": "FILE_FAILED",
+                "protocol_version": PROTOCOL_VERSION,
+                "transfer_id": transfer_id,
+                "file_id": file_id,
+                "reason": reason,
             },
         )
 
