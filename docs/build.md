@@ -137,6 +137,28 @@ python -m unittest discover -s tests -v
 
 Workflow di `.github/workflows/tests.yml` menjalankan perintah yang sama pada Ubuntu dan Windows untuk push dan pull request ke `nisko/dev` serta `main`. Workflow memasang uv dan dependensi terlebih dahulu. Tidak ada tahap deploy otomatis.
 
+## Pengujian dan CI
+
+Jalankan seluruh pengujian dengan:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Workflow di `.github/workflows/tests.yml` menjalankan perintah yang sama pada Ubuntu dan Windows untuk push dan pull request ke `nisko/dev` serta `main`. Workflow memasang uv dan dependensi terlebih dahulu. Tidak ada tahap deploy otomatis.
+
+## Pemecahan masalah
+
+PowerShell menolak aktivasi skrip: jalankan `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` sekali pada terminal tersebut.
+
+`conda` tidak ditemukan di shell `sh`: gunakan `setup.ps1` pada Windows, atau aktifkan hook conda dari `conda info --base` sebelum menjalankan `setup.sh`.
+
+Prefix menunjukkan path sistem: aktifkan environment `directp2p` atau `.venv` sebelum menjalankan perintah.
+
+Discovery tidak menemukan peer: periksa subnet IPv4 kedua perangkat, aturan firewall untuk UDP 38470 dan TCP 38471, serta pengaturan AP isolation.
+
+Launcher mengeluarkan pesan `Run setup first`: jalankan `setup.ps1`, `setup.bat`, atau `setup.sh` sekali untuk membuat `.env-active`.
+
 ## Pemecahan masalah
 
 PowerShell menolak aktivasi skrip: jalankan `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` sekali pada terminal tersebut.

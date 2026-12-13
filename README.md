@@ -1,4 +1,158 @@
-# DirectP2P
-A Python-based peer-to-peer file transfer application using TCP socket programming over LAN
+<div align="center">
 
-See [docs/DEV_SETUP.md](docs/DEV_SETUP.md) for environment setup and [docs/build.md](docs/build.md) for build and run instructions.
+# DirectP2P
+
+**DirectP2P** — Aplikasi transfer file peer-to-peer berbasis TCP socket melalui jaringan Local Area Network (LAN)
+
+[![status-active](https://img.shields.io/badge/status-active-brightgreen?style=for-the-badge)](https://github.com/COWGRAMMAR/DirectP2P)
+[![Python-3.15](https://img.shields.io/badge/Python-3.15-294172?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
+[![UDP+TCP](https://img.shields.io/badge/UDP+TCP-39ff14?style=for-the-badge)](https://github.com/COWGRAMMAR/DirectP2P)
+[![x86_64](https://img.shields.io/badge/arch-x86_64-informational?style=for-the-badge)](https://github.com/COWGRAMMAR/DirectP2P)
+[![license-MIT](https://img.shields.io/badge/license-MIT-green?style=for-the-badge)](LICENSE)
+[![made%20in-Indonesia](https://img.shields.io/badge/made%20in-Indonesia-red?style=for-the-badge)](https://github.com/COWGRAMMAR/DirectP2P)
+
+[![build-exe](https://img.shields.io/badge/build-exe-blue?style=flat-square)](docs/build.md)
+[![PRs-welcome](https://img.shields.io/badge/PRs-welcome-brightgreen?style=flat-square)](CONTRIBUTING.md)
+
+</div>
+
+---
+
+## 🔭 Gambaran Umum
+
+DirectP2P adalah aplikasi transfer file peer-to-peer melalui jaringan LAN yang dibangun dengan socket Python. Perangkat menemukan satu sama lain melalui UDP broadcast dan mentransfer file langsung melalui TCP socket — tanpa cloud storage, tanpa server perantara, tanpa framework REST.
+
+| Layer | Teknologi | Port | Tujuan |
+|-------|-----------|------|--------|
+| Discovery | UDP broadcast/unicast | 38470 | Temukan perangkat di LAN |
+| Transfer | TCP socket | 38471 | Kirim dan terima file |
+| Framing | Panjang awalan + header JSON + payload | — | Framing pesan melalui stream TCP |
+| TUI | Textual + Rich | — | Antarmuka pengguna terminal |
+| Metadata | SQLite | — | Riwayat transfer dan checkpoint resume |
+| Integritas | SHA-256 | — | Validasi sumber dan file terima |
+
+## ✨ Fitur
+
+| Fitur | Deskripsi |
+|-------|-----------|
+| 🔍 Penemuan perangkat | UDP broadcast menemukan perangkat DirectP2P di subnet LAN; balasan unicast `ANNOUNCE` |
+| 📦 Transfer file TCP | Framing panjang-awalan dengan header JSON dan payload biner, maksimal 1 MiB per chunk |
+| ⏸️ Pause / Resume | Siklus transfer lifecycle dengan checkpoint resume, termasuk setelah restart aplikasi |
+| 🔒 Validasi integritas | SHA-256 hash sumber dan file terima; ketidakcocokan gagalkan transfer |
+| 🛡️ Keamanan jalur | Pengirim dibatasi pada direktori yang diizinkan; penerima memvalidasi jalur tujuan |
+| 🧠 State machine | Status file dan sesi (`Pending`, `Transferring`, `Paused`, `Interrupted`, `Completed`, `Failed`, `Skipped`, `Cancelled`) |
+| ⏱️ Penanganan timeout | Timeout bernama 20 detik per operasi; tidak ada retry otomatis atau backoff |
+
+## 📥 Unduhan
+
+Berkas executable Windows diterbitkan sebagai aset rilis. Verifikasi checksum sebelum menjalankan:
+
+```bash
+sha256sum -c SHA256SUMS
+```
+
+Harapkan: `DirectP2P.exe: OK`
+
+## 🚀 Mulai Cepat
+
+Klon repositori dan siapkan lingkungan:
+
+```bash
+git clone https://github.com/COWGRAMMAR/DirectP2P.git
+cd DirectP2P
+git switch nisko/dev
+```
+
+Dengan **conda** (direkomendasikan):
+
+```powershell
+.\setup.ps1
+```
+
+Atau **tanpa conda** (`.venv` ketat, jangan Python sistem):
+
+```bash
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+uv pip install -r requirements.txt
+```
+
+Kemudian jalankan:
+
+```powershell
+.\launch.ps1
+```
+
+Atau jalankan langsung:
+
+```bash
+python -m src.main
+```
+
+Verifikasi hasil penyiapan:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+## 🔨 Bangun dari Sumber
+
+Bungkus executable Windows dengan PyInstaller:
+
+```powershell
+.\build.bat
+```
+
+Output: `dist/DirectP2P.exe` — executable mandiri yang berjalan tanpa setup Python manual.
+
+Bangun ulang setelah mengubah impor atau menambah modul. Simpan hasil build terakhir sebagai artefak rilis bila diperlukan.
+
+## 🧰 Perintah Khusus
+
+| Perintah | Tujuan |
+|----------|--------|
+| `.\setup.ps1` | Buat lingkungan conda `directp2p` dan pasang dependensi dengan uv |
+| `.\launch.ps1` | Mulai aplikasi DirectP2P |
+| `.\build.bat` | Bangun executable Windows via PyInstaller |
+| `python -m unittest discover -s tests -v` | Jalankan seluruh suite tes |
+
+### ⌨️ Pintasan Keyboard (TUI)
+
+| Pintasan | Tindakan |
+|----------|----------|
+| `Ctrl+C` | Hentikan aplikasi dengan baik |
+
+## 📚 Dokumentasi
+
+Lihat [docs/README.md](docs/README.md) untuk daftar lengkap dokumen desain dan setup.
+
+## 👥 Tim
+
+| Peran | Nama | Tanggung jawab |
+|-------|------|----------------|
+| Engineer 1 | Nisko | Jaringan, protokol, pengiriman proyek |
+| Engineer 2 | — | Mesin transfer (siklus, chunking, resume) |
+| Engineer 3 | — | Penyimpanan, manajemen berkas, SQLite |
+| Desainer UI/UX | — | Tata letak dan interaksi TUI |
+
+## 🤝 Berkontribusi
+
+1. Fork repositori
+2. Buat cabang fitur dari `main`
+3. Lakukan perubahan dan tambahkan tes
+4. Jalankan `python -m unittest discover -s tests -v`
+5. Buka pull request ke `main`
+
+Lihat [CONTRIBUTING.md](CONTRIBUTING.md) untuk petunjuk detail.
+
+## 📄 Lisensi
+
+Didistribusikan di bawah Lisensi MIT. Lihat [LICENSE](LICENSE) untuk informasi selengkapnya.
+
+<div align="center">
+
+⭐ Berikan bintang repositori ini jika berguna
+
+Dibuat dengan ❤️ di Indonesia
+
+</div>
