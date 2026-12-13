@@ -120,28 +120,9 @@ Bangun ulang setelah mengubah impor atau menambah modul. Simpan hasil build tera
 
 Lihat [docs/README.md](docs/README.md) untuk daftar lengkap dokumen desain dan setup.
 
-## 👥 Tim
-
-| Peran | Nama | Tanggung jawab |
-|-------|------|----------------|
-| Engineer 1 | Nisko | Jaringan, protokol, pengiriman proyek |
-| Engineer 2 | - | Mesin transfer (siklus, chunking, resume) |
-| Engineer 3 | - | Penyimpanan, manajemen berkas, SQLite |
-| Desainer UI/UX | - | Tata letak dan interaksi TUI |
-
-## 🤝 Berkontribusi
-
-1. Fork repositori
-2. Buat cabang fitur dari `main`
-3. Lakukan perubahan dan tambahkan tes
-4. Jalankan `python -m unittest discover -s tests -v`
-5. Buka pull request ke `main`
-
-Lihat [CONTRIBUTING.md](CONTRIBUTING.md) untuk petunjuk detail.
-
 ## 📄 Lisensi
 
-Didistribusikan di bawah Lisensi MIT. Lihat [LICENSE](LICENSE) untuk informasi selengkapnya.
+Didistribusikan di bawah Lisensi MIT. Lihat [LICENSE](LICENSE.md) untuk informasi selengkapnya.
 
 <div align="center">
 
