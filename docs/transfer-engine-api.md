@@ -5,7 +5,7 @@ Referensi API untuk AI coding agent yang mengintegrasikan UI atau tooling dengan
 Kontrak terkait:
 
 - `docs/storage-contract.md` untuk desain skema dan semantik penyimpanan.
-- `docs/PROTOCOL_CONTRACT.md` untuk format wire TCP.
+- `docs/protocol-contract.md` untuk format wire TCP.
 - `docs/struktur-file.md` untuk struktur repo.
 
 Istilah status di dokumen ini:
@@ -348,7 +348,7 @@ def send_message(sock, header, payload=b"") -> None
 def recv_message(sock) -> tuple[dict, bytes]
 ```
 
-Nilai konstanta: `PROTOCOL_VERSION = 1`, `RESUME_TIMEOUT = 20`, `MAX_HEADER = 32 * 1024`, `MAX_PAYLOAD = 1024 * 1024`. `REJECT_REASONS` dipakai validasi `RESUME_REJECT` (`SOURCE_MISSING`, `SOURCE_CHANGED`, `SESSION_MISMATCH`). `FILE_FAILED_REASONS` (`HASH_MISMATCH`, `SOURCE_INVALID`, `FILE_ERROR`). Detail wire ada di `docs/PROTOCOL_CONTRACT.md`.
+Nilai konstanta: `PROTOCOL_VERSION = 1`, `RESUME_TIMEOUT = 20`, `MAX_HEADER = 32 * 1024`, `MAX_PAYLOAD = 1024 * 1024`. `REJECT_REASONS` dipakai validasi `RESUME_REJECT` (`SOURCE_MISSING`, `SOURCE_CHANGED`, `SESSION_MISMATCH`). `FILE_FAILED_REASONS` (`HASH_MISMATCH`, `SOURCE_INVALID`, `FILE_ERROR`). Detail wire ada di `docs/protocol-contract.md`.
 
 `src/network/listener.py`:
 

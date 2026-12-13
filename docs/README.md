@@ -2,11 +2,10 @@
 
 | Dokumen | Tujuan |
 | ---------- | --------- |
-| [DEV_SETUP.md](DEV_SETUP.md) | Penyiapan lingkungan (conda dan venv) |
-| [build.md](build.md) | Petunjuk pembuatan dan menjalankan |
-| [PROTOCOL_CONTRACT.md](PROTOCOL_CONTRACT.md) | Kontrak framing dan pesan TCP |
-| [DirectP2P-MVP-v4.md](DirectP2P-MVP-v4.md) | Spesifikasi MVP yang disepakati |
-| [TRANSFER_ENGINE_API.md](TRANSFER_ENGINE_API.md) | Referensi API mesin transfer |
-| [TRANSFER_ENGINE_GUIDE.md](TRANSFER_ENGINE_GUIDE.md) | Panduan pengguna mesin transfer |
+| [build.md](build.md) | Penyiapan lingkungan (conda dan venv) |
+| [protocol-contract.md](protocol-contract.md) | Kontrak framing dan pesan TCP |
+| [directp2p-mvp-v4.md](directp2p-mvp-v4.md) | Spesifikasi MVP yang disepakati |
+| [transfer-engine-api.md](transfer-engine-api.md) | Referensi API mesin transfer |
+| [transfer-engine-guide.md](transfer-engine-guide.md) | Panduan pengguna mesin transfer |
 | [storage-contract.md](storage-contract.md) | Kontrak lapisan penyimpanan |
-| [LAN-TEST.md](LAN-TEST.md) | Catatan pengujian LAN |
+| [lan-test.md](lan-test.md) | Catatan pengujian LAN |

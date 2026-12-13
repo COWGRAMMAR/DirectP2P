@@ -1,34 +1,34 @@
-# LAN Test Procedure
+# Prosedur Uji LAN
 
-This document is a manual procedure for checking DirectP2P between two physical devices on one LAN. It covers Windows and Linux. It is not evidence that a LAN test passed. Automated tests run on loopback and do not verify real broadcast discovery, firewall behavior, or cross-device transfers.
+Dokumen ini adalah prosedur manual untuk memeriksa DirectP2P antara dua perangkat fisik di satu LAN. Dokumen mencakup Windows dan Linux. Dokumen bukan bukti bahwa uji LAN telah lulus. Uji otomatis berjalan di loopback dan tidak memverifikasi discovery broadcast, perilaku firewall, atau transfer antardiri.
 
-## Purpose and scope
+## Tujuan dan cakupan
 
-Run these steps on two machines that share a LAN segment. Each machine runs one DirectP2P instance. The procedure checks discovery, one incoming offer, accept and reject, SHA-256 verification, multiple files in one session, and a BUSY attempt during an active session.
+Jalankan langkah berikut pada dua perangkat yang berbagi segmen LAN. Setiap mesin menjalankan satu instance DirectP2P. Prosedur memeriksa discovery, satu offer masuk, terima dan tolak, verifikasi SHA-256, beberapa file dalam satu sesi, dan percobaan BUSY selama sesi aktif.
 
-## Ports and firewall
+## Port dan firewall
 
-- TCP 38471 carries transfer sessions.
-- UDP 38470 carries discovery datagrams.
-- Allow inbound TCP 38471 and inbound UDP 38470 on both machines.
-- Windows: add an inbound rule for the two ports in Windows Defender Firewall with Advanced Security.
-- Linux: open the same ports in the active firewall, for example `sudo ufw allow 38471/tcp` and `sudo ufw allow 38470/udp`.
+- TCP 38471 membawa sesi transfer.
+- UDP 38470 membawa datagram discovery.
+- Izinkan traffic masuk TCP 38471 dan UDP 38470 pada kedua mesin.
+- Windows: tambahkan aturan masuk untuk kedua port di Windows Defender Firewall with Advanced Security.
+- Linux: buka port yang sama di firewall yang aktif, misalnya `sudo ufw allow 38471/tcp` dan `sudo ufw allow 38470/udp`.
 
-## Setup on each machine
+## Pengaturan pada setiap mesin
 
-Activate the project environment before launching.
+Aktifkan environment proyek sebelum meluncurkan.
 
 ```sh
 conda activate directp2p
 python -m src.main
 ```
 
-Environment overrides:
+Overrides environment:
 
-- `DIRECTP2P_DB` sets the SQLite database path. The default is `data/history.db`.
-- `DIRECTP2P_RECEIVE_DIR` sets the receive directory. The default is `Documents/DirectP2P`.
+- `DIRECTP2P_DB` menetukan path basis data SQLite. Nilai default adalah `data/history.db`.
+- `DIRECTP2P_RECEIVE_DIR` menetukan direktori terima. Nilai default adalah `Documents/DirectP2P`.
 
-Example launch with overrides:
+Contoh peluncuran dengan override:
 
 ```powershell
 $env:DIRECTP2P_DB="C:\tmp\d2p\history.db"
@@ -36,37 +36,37 @@ $env:DIRECTP2P_RECEIVE_DIR="C:\tmp\d2p\received"
 python -m src.main
 ```
 
-The CLI prints `> ` for input. Type `help` to list commands. Type `devices` to list discovered peers and `quit` to shut down.
+CLI mencetak `> ` untuk masukan. Ketik `help` untuk mencantumkan perintah. Ketik `devices` untuk mencantumkan peer yang ditemukan. Ketik `quit` untuk matikan.
 
-## Scenario steps
+## Langkah skenario
 
-1. Start the application on both devices. Confirm each prints a prompt and stays running.
-2. On both devices run `devices`. Confirm each device sees the other device name, IP, and TCP port after the discovery interval.
-3. On device A run `send 1 <path-to-file>` to offer one file to device B.
-4. On device B confirm the offer appears, then run `accept`. Confirm device A reports the session finished and device B writes the file under the receive directory.
-5. Compare the SHA-256 of the source file and the received file with `sha256sum` on Linux or `Get-FileHash -Algorithm SHA256` on Windows. They must match. Run `history` on both devices to confirm the session is listed.
-6. Repeat the transfer with three files in one command on device A, for example `send 1 <file1> <file2> <file3>`. Accept on device B and confirm all three files arrive with matching bytes.
-7. Start another offer from A to B and run `reject` on B. Confirm A reports a rejected session and no file is written.
-8. Start an offer from A to B and leave it pending. From a third device, or a second copy of the app pointed at B, send to B. Confirm the second attempt is rejected with BUSY. Then accept the first offer and confirm it completes.
+1. Mulai aplikasi pada kedua perangkat. Konfirmasi masing-masing mencetak prompt dan tetap berjalan.
+2. Pada kedua perangkat jalankan `devices`. Konfirmasi masing-masing perangkat melihat nama perangkat lain, IP, dan port TCP setelah interval discovery.
+3. Pada perangkat A jalankan `send 1 <path-to-file>` untuk menawarkan satu file ke perangkat B.
+4. Pada perangkat B konfirmasi offer muncul, lalu jalankan `accept`. Konfirmasi perangkat A melaporkan sesi selesai dan perangkat B menulis file di direktori terima.
+5. Bandingkan SHA-256 berkas sumber dan berkas terima dengan `sha256sum` pada Linux atau `Get-FileHash -Algorithm SHA256` pada Windows. Harus cocok. Jalankan `history` pada kedua perangkat untuk mengonfirmasi sesi tercantum.
+6. Ulangi transfer dengan tiga file dalam satu perintah pada perangkat A, misalnya `send 1 <file1> <file2> <file3>`. Terima pada perangkat B dan konfirmasi ketiga file tiba dengan byte yang cocok.
+7. Mulai offer lain dari A ke B dan jalankan `reject` pada B. Konfirmasi A melaporkan sesi ditolak dan tidak ada file yang tertulis.
+8. Mulai offer dari A ke B dan biarkan pending. Dari perangkat ketiga, atau salinan kedua aplikasi yang diarahkan ke B, kirim ke B. Konfirmasi percobaan kedua ditolak dengan BUSY. Lalu terima offer pertama dan konfirmasi selesai.
 
-## Results
+## Hasil
 
-Fill the actual result and status during a real run. Leave `belum dijalankan` and `belum diverifikasi` until a run is recorded.
+Isi hasil aktual dan status selama uji nyata. Biarkan `belum dijalankan` dan `belum diverifikasi` hingga uji direkam.
 
 | Skenario | Langkah | Hasil yang diharapkan | Hasil aktual | Status |
 |---|---|---|---|---|
 | Aplikasi berjalan di dua perangkat | Langkah 1 | Kedua instance aktif dan menerima input | Kedua instance berhasil dijalankan dan menerima input. | berhasil |
 | Discovery menemukan kedua perangkat | Langkah 2 | `devices` menampilkan perangkat lain dengan IP dan port TCP | Kedua perangkat saling menemukan dan menampilkan IP. | berhasil |
 | Kirim satu file dari A ke B | Langkah 3 | B menerima penawaran satu file | File berhasil diterima secara utuh. | berhasil |
-| Accept dan transfer selesai | Langkah 4 | Sesi selesai, file tertulis di direktori terima | Transfer selesai dan file dapat dibuka. | berhasil  |
-| Verifikasi SHA-256 | Langkah 5 | Hash sumber dan hasil identik, sesi tercatat di riwayat |  Hash file sumber dan hasil identik. | berhasil  |
+| Accept dan transfer selesai | Langkah 4 | Sesi selesai, file tertulis di direktori terima | Transfer selesai dan file dapat dibuka. | berhasil |
+| Verifikasi SHA-256 | Langkah 5 | Hash sumber dan hasil identik, sesi tercatat di riwayat | Hash file sumber dan hasil identik. | berhasil |
 | Beberapa file dalam satu sesi | Langkah 6 | Tiga file diterima dengan isi yang benar | Empat file berbeda berhasil dikirim dan diterima. | berhasil |
-| Reject penawaran | Langkah 7 | Sesi ditolak dan tidak ada file tertulis | Penerima menolak penawaran dan tidak mendapatkan file.	 | berhasil |
+| Tolak penawaran | Langkah 7 | Sesi ditolak dan tidak ada file tertulis | Penerima menolak penawaran dan tidak mendapatkan file. | berhasil |
 | BUSY saat sesi aktif | Langkah 8 | Percobaan kedua ditolak BUSY, sesi pertama selesai | Belum diuji karena tidak tersedia perangkat ketiga. | belum diverifikasi |
 
-## Limits of this document
+## Batasan dokumen ini
 
-A localhost-only test does not count as LAN verification. Discovery broadcast, firewall rules, and cross-device transfer behavior only appear when two physical devices run the steps above. This file records a procedure. It does not claim a pass until the results table is filled from a real run.
+Uji hanya localhost tidak dihitung sebagai uji LAN. Discovery broadcast, aturan firewall, dan perilaku transfer antardiri hanya muncul ketika dua perangkat fisik menjalankan langkah di atas. Berkas ini mencatat prosedur. Berkas tidak mengklaim lulus hingga hasil tabel diisi dari uji nyata.
 
 
 hasil log dari kedua device selama menjalankan sistem

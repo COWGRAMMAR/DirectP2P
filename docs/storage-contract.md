@@ -3,6 +3,21 @@
 > Status: Kontrak desain. Implementasi ada di `src/storage/`.
 > Tanggal: 2026-12-03
 
+## 📊 Knowledge Graph Cross-References
+
+This document is part of the `Storage` community (Community 4) in the Graphify knowledge graph (`graphify-out/graph.json`). Storage is a god node (54 edges). It is one of the core abstractions of DirectP2P:
+
+| Graph Node | File | Relation |
+|------------|------|----------|
+| `Storage` | `src/storage/store.py` | SQLite metadata store, checkpoint and state transitions |
+| `FileState` | `src/transfer/state.py` | File lifecycle states consumed by Storage |
+| `SessionState` | `src/transfer/state.py` | Session lifecycle states consumed by Storage |
+| `Receiver` | `src/transfer/receiver.py` | Calls Storage for checkpoint, file state, session state |
+| `Sender` | `src/transfer/sender.py` | Calls Storage for checkpoint, file state, session state |
+| `TcpListener` | `src/network/listener.py` | Independent; does not touch Storage |
+
+See `docs/transfer-engine-api.md` (Section E) for the full Storage API reference consumed by Sender and Receiver.
+
 ## 1. Ringkasan desain dan batas tanggung jawab
 
 ### 1.1 Tujuan
@@ -17,7 +32,7 @@ Dokumen ini mendefinisikan kontrak Storage untuk MVP DirectP2P. Kontrak ini menj
 | Modul transfer yang ada hanya `src/transfer/state.py`; berisi model state dan guard transisi sesi/file. | `src/transfer/state.py` |
 | `device_id` persisten diinisialisasi lewat `Storage.initialize_device_id()` dan disimpan di database. | `src/storage/store.py` |
 | Validasi sumber file dan fingerprint lokal sudah ada di `src/file_integrity.py` (`SourceFingerprint`: `file_size`, `mtime_ns`, `sha256`). | `src/file_integrity.py` |
-| Framing TCP dan payload protokol didefinisikan di `src/network/protocol.py` dan `docs/PROTOCOL_CONTRACT.md`. | `docs/PROTOCOL_CONTRACT.md`, `src/network/protocol.py` |
+| Framing TCP dan payload protokol didefinisikan di `src/network/protocol.py` dan `docs/protocol-contract.md`. | `docs/protocol-contract.md`, `src/network/protocol.py` |
 
 ### 1.3 Batas tanggung jawab
 
@@ -148,7 +163,7 @@ Constraint dan index usulan:
 
 ### 2.6 Catatan tentang `mtime_ns`
 
-- `mtime_ns` tidak ada di payload `OFFER` (`file_id,name,size,sha256`) dan tidak ditambahkan ke protokol. Fakta ini sesuai `docs/PROTOCOL_CONTRACT.md`.
+- `mtime_ns` tidak ada di payload `OFFER` (`file_id,name,size,sha256`) dan tidak ditambahkan ke protokol. Fakta ini sesuai `docs/protocol-contract.md`.
 - `file_integrity.SourceFingerprint` dan `validate_source` sudah memakai `mtime_ns` untuk validasi sumber lokal. Fakta ini sesuai `src/file_integrity.py`.
 - Usulan: simpan `mtime_ns` di `transfer_files.mtime_ns` sebagai metadata lokal.
 - Pengirim outgoing: `mtime_ns` diisi saat menawarkan/menyiapkan transfer dari fingerprint sumber.

@@ -2,7 +2,7 @@
 
 # DirectP2P
 
-**DirectP2P** — Aplikasi transfer file peer-to-peer berbasis TCP socket melalui jaringan Local Area Network (LAN)
+**DirectP2P**. Aplikasi transfer file peer-to-peer berbasis TCP socket melalui jaringan Local Area Network (LAN)
 
 [![status-active](https://img.shields.io/badge/status-active-brightgreen?style=for-the-badge)](https://github.com/COWGRAMMAR/DirectP2P)
 [![Python-3.15](https://img.shields.io/badge/Python-3.15-294172?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
@@ -20,16 +20,16 @@
 
 ## 🔭 Gambaran Umum
 
-DirectP2P adalah aplikasi transfer file peer-to-peer melalui jaringan LAN yang dibangun dengan socket Python. Perangkat menemukan satu sama lain melalui UDP broadcast dan mentransfer file langsung melalui TCP socket — tanpa cloud storage, tanpa server perantara, tanpa framework REST.
+DirectP2P adalah aplikasi transfer file peer-to-peer melalui jaringan LAN yang dibangun dengan socket Python. Perangkat menemukan satu sama lain melalui UDP broadcast dan mentransfer file langsung melalui TCP socket. Tidak ada cloud storage, tidak ada server perantara, tidak ada framework REST.
 
 | Layer | Teknologi | Port | Tujuan |
 |-------|-----------|------|--------|
 | Discovery | UDP broadcast/unicast | 38470 | Temukan perangkat di LAN |
 | Transfer | TCP socket | 38471 | Kirim dan terima file |
-| Framing | Panjang awalan + header JSON + payload | — | Framing pesan melalui stream TCP |
-| TUI | Textual + Rich | — | Antarmuka pengguna terminal |
-| Metadata | SQLite | — | Riwayat transfer dan checkpoint resume |
-| Integritas | SHA-256 | — | Validasi sumber dan file terima |
+| Framing | Panjang awalan + header JSON + payload | - | Framing pesan melalui stream TCP |
+| TUI | Textual + Rich | - | Antarmuka pengguna terminal |
+| Metadata | SQLite | - | Riwayat transfer dan checkpoint resume |
+| Integritas | SHA-256 | - | Validasi sumber dan file terima |
 
 ## ✨ Fitur
 
@@ -103,7 +103,7 @@ Bungkus executable Windows dengan PyInstaller:
 .\build.bat
 ```
 
-Output: `dist/DirectP2P.exe` — executable mandiri yang berjalan tanpa setup Python manual.
+Output: `dist/DirectP2P.exe`. Executable mandiri yang berjalan tanpa setup Python manual.
 
 Bangun ulang setelah mengubah impor atau menambah modul. Simpan hasil build terakhir sebagai artefak rilis bila diperlukan.
 
@@ -131,9 +131,9 @@ Lihat [docs/README.md](docs/README.md) untuk daftar lengkap dokumen desain dan s
 | Peran | Nama | Tanggung jawab |
 |-------|------|----------------|
 | Engineer 1 | Nisko | Jaringan, protokol, pengiriman proyek |
-| Engineer 2 | — | Mesin transfer (siklus, chunking, resume) |
-| Engineer 3 | — | Penyimpanan, manajemen berkas, SQLite |
-| Desainer UI/UX | — | Tata letak dan interaksi TUI |
+| Engineer 2 | - | Mesin transfer (siklus, chunking, resume) |
+| Engineer 3 | - | Penyimpanan, manajemen berkas, SQLite |
+| Desainer UI/UX | - | Tata letak dan interaksi TUI |
 
 ## 🤝 Berkontribusi
 
