@@ -51,6 +51,29 @@ def accept(**overrides):
     return msg
 
 
+def file_failed(**overrides):
+    msg = {
+        "type": "FILE_FAILED",
+        "protocol_version": 1,
+        "transfer_id": TRANSFER_ID,
+        "file_id": FILE_ID,
+        "reason": "HASH_MISMATCH",
+    }
+    msg.update(overrides)
+    return msg
+
+
+def skip(**overrides):
+    msg = {
+        "type": "SKIP",
+        "protocol_version": 1,
+        "transfer_id": TRANSFER_ID,
+        "file_id": FILE_ID,
+    }
+    msg.update(overrides)
+    return msg
+
+
 class ProtocolTests(unittest.TestCase):
     def test_round_trip(self):
         sender = FakeSocket()
@@ -123,6 +146,43 @@ class ProtocolTests(unittest.TestCase):
         }
         with self.assertRaises(ProtocolError):
             validate(msg)
+
+    def test_resume_timeout_is_defined_once(self):
+        from src.network import protocol
+        from src.transfer import receiver, sender
+
+        self.assertEqual(protocol.RESUME_TIMEOUT, 20)
+        self.assertIs(sender.RESUME_TIMEOUT, protocol.RESUME_TIMEOUT)
+        self.assertIs(receiver.RESUME_TIMEOUT, protocol.RESUME_TIMEOUT)
+
+    def test_pause_ack_requires_offset(self):
+        with self.assertRaises(ProtocolError):
+            validate(
+                {
+                    "type": "PAUSE_ACK",
+                    "protocol_version": 1,
+                    "transfer_id": TRANSFER_ID,
+                    "file_id": FILE_ID,
+                }
+            )
+
+    def test_file_failed_and_skip_are_valid(self):
+        validate(file_failed())
+        validate(skip())
+
+    def test_file_failed_reason_must_be_known(self):
+        with self.assertRaises(ProtocolError):
+            validate(file_failed(reason="UNKNOWN"))
+
+    def test_skip_requires_file_id(self):
+        msg = skip()
+        del msg["file_id"]
+        with self.assertRaises(ProtocolError):
+            validate(msg)
+
+    def test_file_failed_rejects_non_uuid_file_id(self):
+        with self.assertRaises(ProtocolError):
+            validate(file_failed(file_id="not-a-uuid"))
 
 
 if __name__ == "__main__":

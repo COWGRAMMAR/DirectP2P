@@ -80,6 +80,16 @@ class DiscoveryService:
 
     def stop(self):
         self._stop.set()
+        sock = self._sock
+        if sock:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except (OSError, AttributeError):
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
         if self._thread:
             self._thread.join(timeout=1)
 
@@ -91,6 +101,7 @@ class DiscoveryService:
 
     def _run(self):
         sock = self._sock or self._open_socket()
+        self._sock = sock
         next_broadcast = 0
         while not self._stop.is_set():
             now = self._now()

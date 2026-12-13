@@ -47,6 +47,19 @@ def offer():
     }
 
 
+def resume():
+    return {
+        "type": "RESUME",
+        "protocol_version": 1,
+        "sender_device_id": PEER_ID,
+        "receiver_device_id": SELF_ID,
+        "transfer_id": TRANSFER_ID,
+        "file_id": PEER_ID,
+        "receiver_offset": 0,
+        "expected_sha256": "a" * 64,
+    }
+
+
 def connection_with(header):
     buffer = FakeConnection()
     send_message(buffer, header)
@@ -86,6 +99,15 @@ class ListenerTests(unittest.TestCase):
         self.assertEqual(received, [])
         self.assertTrue(conn.closed)
         self.assertEqual(conn.outgoing, bytearray())
+
+    def test_resume_reaches_callback(self):
+        received = []
+        app = TcpListener(on_offer=lambda header, conn: received.append(header))
+        conn = connection_with(resume())
+        app._handle(conn)
+        self.assertEqual(len(received), 1)
+        self.assertEqual(received[0]["type"], "RESUME")
+        self.assertFalse(conn.closed)
 
     def test_non_offer_closes_connection(self):
         received = []
