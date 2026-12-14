@@ -3,6 +3,9 @@ commit-message.txt
 -task-for-ai.md
 AGENTS.md
 
+# Hasil knowledge graph Graphify (turunan, tidak di-commit)
+graphify-out/
+
 # AI agent session data
 .omo/
 .opencode

@@ -2,12 +2,12 @@
 
 Panduan ini mencatat cara menyiapkan, menguji, menjalankan, dan membungkus DirectP2P. Setiap bagian bisa diperluas ketika modul baru masuk. Tuliskan langkah baru di bagian yang sesuai, bukan di bagian yang sudah usang.
 
-Aturan protokol ada di `PROTOCOL_CONTRACT.md`. Keputusan produk ada di `DirectP2P-MVP-v4.md`.
+Aturan protokol ada di `protocol-contract.md`. Keputusan produk ada di `directp2p-mvp-v4.md`.
 
 ## Persyaratan
 
 - Git.
-- conda dengan Python 3.15.2, atau Python 3.11 atau lebih baru dari python.org.
+- conda dengan Python 3.15.2, atau Python 3.11 atau lebih baru dari python.org. Minimum Python 3.11 karena Anaconda berhenti membangun paket 3.10 pada channel `defaults` setelah Oktober 2026. Gunakan 3.14.7 jika paket tidak punya wheel untuk 3.15.
 - uv. Skrip setup memasangnya secara otomatis.
 - Windows untuk membangun berkas `.exe`. Linux atau WSL untuk menjalankan skrip `.sh`.
 
@@ -41,9 +41,11 @@ conda activate directp2p
 uv pip install -r requirements.txt
 ```
 
+Nama environment adalah `directp2p`, dicatat dalam `environment.yml`. `uv pip install` menargetkan `CONDA_PREFIX` yang aktif, jadi tidak ada yang masuk ke environment dasar.
+
 ## Penyiapan tanpa conda
 
-Buat `.venv` di akar repositori agar environment ikut bersama checkout. Gunakan interpreter yang diinginkan, misalnya path lengkap ke Python 3.15.
+Buat `.venv` di akar repositori agar environment ikut bersama checkout. Gunakan interpreter yang diinginkan, misalnya `py -3.15 -m venv .venv` pada Windows.
 
 Windows PowerShell:
 
@@ -72,9 +74,9 @@ Pasang dependensi dengan uv:
 uv pip install -r requirements.txt
 ```
 
-Jika uv belum ada, jalankan `python -m pip install uv` sekali di dalam environment aktif. Setelah itu pakai uv untuk pemasangan berikutnya. `pip install` hanya sebagai cadangan.
+Jika uv belum ada, pasang sekali ke dalam environment aktif dengan `python -m pip install uv`, lalu pakai uv untuk segala hal setelahnya. `pip install` hanya sebagai cadangan, bukan default.
 
-`setup.ps1` dan `setup.sh` menulis `.env-active` dengan nilai `venv` ketika conda tidak tersedia. `.venv` dan `.env-active` tidak masuk git. Jangan commit keduanya.
+`setup.ps1` dan `setup.sh` menulis `.env-active` dengan nilai `venv` jika conda tidak tersedia. `.venv` dan `.env-active` tidak masuk git. Jangan commit keduanya.
 
 ## Memeriksa hasil penyiapan
 
@@ -86,7 +88,7 @@ python -c "import sys, textual, psutil, rich; print(sys.prefix)"
 python -m unittest discover -s tests -v
 ```
 
-Prefix harus menunjukkan `directp2p` atau `.venv`. Path sistem berarti environment belum aktif.
+Prefix harus menunjukkan `directp2p` atau `.venv`. Path sistem berarti environment belum aktif. Jika prefix menunjukkan path sistem, environment belum aktif, maka hentikan dan perbaiki sebelum menjalankan aplikasi.
 
 ## Menjalankan aplikasi
 
@@ -104,7 +106,7 @@ Aplikasi juga bisa dijalankan langsung dari environment aktif:
 python -m src.main
 ```
 
-Proses berhenti ketika pengguna menekan Ctrl+C.
+Proses berhenti ketika pengguna menekan Ctrl+C atau mengetik `quit`.
 
 Variabel lingkungan yang dikenal:
 
@@ -115,7 +117,7 @@ Variabel lingkungan yang dikenal:
 
 ## Membangun executable Windows
 
-Jalankan dari akar repositori.PowerShell memerlukan awalan `.\`:
+Jalankan dari akar repositori. PowerShell memerlukan awalan `.\`:
 
 ```powershell
 .\build.bat
@@ -125,7 +127,7 @@ Skrip memilih environment sendiri. Jika `conda` ada di PATH, skrip memakai `cond
 
 Skrip memanggil PyInstaller mode onefile dengan `--paths .` agar paket `src` terbaca. Hasilnya ada di `dist/DirectP2P.exe`. Folder `build/`, `dist/`, dan berkas `*.spec` tidak masuk git.
 
-Bangun ulang setelah mengubah import atau menambah modul. Simpan hasil build terakhir sebagai artefact rilis bila diperlukan.
+Bangun ulang setelah mengubah impor atau menambah modul. Simpan hasil build terakhir sebagai artefak rilis bila diperlukan.
 
 ## Pengujian dan CI
 
