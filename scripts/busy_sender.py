@@ -1,8 +1,7 @@
-"""Simulate a second sender to test the BUSY path with only two machines.
+"""Send one OFFER to a busy receiver to test the BUSY rejection.
 
-Run this while the receiver is already holding a pending offer from the first
-sender. The probe sends one OFFER and prints whether the receiver answered
-REJECT with reason BUSY.
+Run it while the receiver already holds a pending offer from the first
+sender. Prints whether the receiver answered REJECT with reason BUSY.
 """
 
 import argparse
@@ -15,11 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.network.protocol import (  # noqa: E402
-    PROTOCOL_VERSION,
-    recv_message,
-    send_message,
-)
+from src.network.protocol import PROTOCOL_VERSION, recv_message, send_message
 
 UDP_PORT = 38470
 TCP_PORT = 38471

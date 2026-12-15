@@ -5,12 +5,22 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen, Screen
-from textual.widgets import Button, DataTable, Footer, Header, Input, Label, RichLog, Static
+from textual.widgets import (
+    Button,
+    DataTable,
+    Footer,
+    Header,
+    Input,
+    Label,
+    RichLog,
+    Static,
+)
 
 HELP = (
-    "commands: help | devices | send <path> [path...] | send --pick | accept | reject | "
-    "conflict <overwrite|rename|skip> | cancel | pause | retry | skip | "
-    "resume <transfer-id> [file-id] | pending | status | history [n] | back | quit"
+    "commands: help | devices | send <path> [path...] | send --pick | "
+    "accept | reject | conflict <overwrite|rename|skip> | cancel | pause | "
+    "retry | skip | resume <transfer-id> [file-id] | pending | status | "
+    "history [n] | back | quit"
 )
 
 
@@ -298,7 +308,6 @@ class MainScreen(Screen):
     def __init__(self, device):
         super().__init__()
         self.device = device
-        self._last_state = None
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -313,7 +322,10 @@ class MainScreen(Screen):
                 Button("Pause", id="btn-pause"),
                 Button("Devices", id="btn-back"),
             ),
-            Input(placeholder="type a command, e.g. help | pause | resume <id>", id="command"),
+            Input(
+                placeholder="type a command, e.g. help | pause | resume <id>",
+                id="command",
+            ),
         )
         yield Footer()
 

@@ -7,9 +7,11 @@ import time
 from src.app import ApplicationError
 
 HELP = (
-    "commands: devices | send <peer-index> <path> [path...] | send <peer-index> --pick | "
-    "accept | reject | conflict <overwrite|rename|skip> | cancel | pause | retry | skip | "
-    "resume <transfer-id> [file-id] | pending | status | history [n] | help | quit"
+    "commands: devices | send <peer-index> <path> [path...] | "
+    "send <peer-index> --pick | accept | reject | "
+    "conflict <overwrite|rename|skip> | cancel | pause | retry | skip | "
+    "resume <transfer-id> [file-id] | pending | status | history [n] | "
+    "help | quit"
 )
 
 
