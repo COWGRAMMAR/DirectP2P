@@ -240,6 +240,77 @@ class ApplicationTestCase(unittest.TestCase):
             if conn is not None:
                 conn.close()
 
+    def _client_pausable_transfer(self, port, offer, payloads, results, go):
+        conn = None
+        try:
+            conn = socket.create_connection(("127.0.0.1", port), timeout=5)
+            conn.settimeout(10)
+            send_message(conn, offer)
+            accept, _ = recv_message(conn)
+            results["accept"] = accept
+            if accept.get("type") != "ACCEPT":
+                return
+            if not go.wait(5):
+                results["error"] = "go timeout"
+                return
+            for entry in offer["files"]:
+                data = payloads[entry["file_id"]]
+                send_message(
+                    conn,
+                    {
+                        "type": "CHUNK",
+                        "protocol_version": PROTOCOL_VERSION,
+                        "transfer_id": offer["transfer_id"],
+                        "file_id": entry["file_id"],
+                        "offset": 0,
+                        "payload_size": len(data),
+                    },
+                    data,
+                )
+                header, _ = recv_message(conn)
+                results.setdefault("responses", []).append(header.get("type"))
+                if header.get("type") == "PAUSE":
+                    send_message(
+                        conn,
+                        {
+                            "type": "PAUSE_ACK",
+                            "protocol_version": PROTOCOL_VERSION,
+                            "transfer_id": offer["transfer_id"],
+                            "file_id": entry["file_id"],
+                            "offset": len(data),
+                        },
+                    )
+                    resume, _ = recv_message(conn)
+                    results["resume"] = resume
+                    if resume.get("type") != "RESUME":
+                        return
+                    send_message(
+                        conn,
+                        {
+                            "type": "RESUME_ACCEPT",
+                            "protocol_version": PROTOCOL_VERSION,
+                            "transfer_id": offer["transfer_id"],
+                            "file_id": entry["file_id"],
+                            "offset": len(data),
+                        },
+                    )
+                send_message(
+                    conn,
+                    {
+                        "type": "COMPLETE",
+                        "protocol_version": PROTOCOL_VERSION,
+                        "transfer_id": offer["transfer_id"],
+                        "file_id": entry["file_id"],
+                    },
+                )
+                done, _ = recv_message(conn)
+                results.setdefault("done", []).append(done)
+        except Exception as exc:
+            results["error"] = repr(exc)
+        finally:
+            if conn is not None:
+                conn.close()
+
     def _client_drop_after_accept(self, port, offer, results):
         conn = None
         try:
@@ -581,6 +652,60 @@ class ApplicationTestCase(unittest.TestCase):
 
         self.assertTrue(self.app.reject_transfer())
         first.join(5)
+        self.assertTrue(wait_until(lambda: not self.app.is_busy()))
+
+    def test_pause_transfer_requires_active_incoming(self):
+        self.app.start()
+        self.assertFalse(self.app.pause_transfer())
+
+    def test_pause_and_resume_incoming_transfer(self):
+        self.app.start()
+        receiver_id = self._device_id()
+        events = self._events()
+        sender_id = str(uuid.uuid4())
+        transfer_id = str(uuid.uuid4())
+        data = b"pause and resume me"
+        entry = file_entry("p.txt", data)
+        offer = make_offer(transfer_id, sender_id, receiver_id, [entry])
+        go = threading.Event()
+        results = {}
+        client = threading.Thread(
+            target=self._client_pausable_transfer,
+            args=(self.port, offer, {entry["file_id"]: data}, results, go),
+            daemon=True,
+        )
+        client.start()
+        self.assertTrue(
+            wait_until(
+                lambda: any(
+                    e.kind == "offer_received" and e.data["transfer_id"] == transfer_id
+                    for e in events
+                )
+            )
+        )
+        self.assertTrue(self.app.accept_transfer())
+        self.assertTrue(wait_until(lambda: results.get("accept")))
+        self.assertEqual(results["accept"].get("type"), "ACCEPT")
+        self.assertTrue(self.app.pause_transfer())
+        go.set()
+        self.assertTrue(
+            wait_until(
+                lambda: (self.app.get_transfer_status().get("session") or {}).get(
+                    "session_state"
+                )
+                == "Paused"
+            )
+        )
+        self.assertTrue(self.app.resume_transfer(transfer_id))
+        client.join(10)
+        self.assertNotIn("error", results)
+        self.assertEqual(results.get("resume", {}).get("type"), "RESUME")
+        destination = self.receive_dir / transfer_id / "p.txt"
+        self.assertTrue(
+            wait_until(
+                lambda: destination.exists() and destination.read_bytes() == data
+            )
+        )
         self.assertTrue(wait_until(lambda: not self.app.is_busy()))
 
     def test_connection_drop_does_not_kill_app(self):

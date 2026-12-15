@@ -76,7 +76,9 @@ Tabel database yang dipakai: `app_metadata` (device_id), `transfers` (satu baris
 
 ## Perbedaan CLI dan TUI
 
-CLI memakai teks per baris. Cocok untuk uji cepat dan screenshot. Perintahnya antara lain `devices`, `send`, `accept`, `reject`, `conflict`, `cancel`, `history`, `status`, `quit`.
+CLI memakai teks per baris. Cocok untuk uji cepat dan screenshot. Perintahnya antara lain `devices`, `send`, `accept`, `reject`, `conflict`, `cancel`, `pause`, `resume`, `history`, `status`, `quit`.
+
+Pause manual dipicu dari sisi penerima. Setelah `pause`, penerima mengirim `PAUSE` di batas chunk, pengirim membalas `PAUSE_ACK`, sesi masuk status `Paused`. Perintah `resume <transfer-id>` di sisi penerima melanjutkan sesi yang sedang dijeda. Pause protokol adalah mekanisme internal yang sama, tetapi dipicu otomatis oleh penerima, bukan oleh user.
 
 TUI memakai layar penuh. Menampilkan tabel perangkat, status, progress, popup persetujuan, popup konflik, riwayat, dan peringatan transfer terputus. Tombol: `s` kirim, `y` terima, `n` tolak, `x` batal, `t` retry, `k` skip, `h` riwayat, `r` segarkan, `q` keluar.
 

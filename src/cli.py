@@ -8,7 +8,7 @@ from src.app import ApplicationError
 
 HELP = (
     "commands: devices | send <peer-index> <path> [path...] | send <peer-index> --pick | "
-    "accept | reject | conflict <overwrite|rename|skip> | cancel | retry | skip | "
+    "accept | reject | conflict <overwrite|rename|skip> | cancel | pause | retry | skip | "
     "resume <transfer-id> [file-id] | pending | status | history [n] | help | quit"
 )
 
@@ -224,6 +224,12 @@ def run_cli(app, *, stdin=sys.stdin, stdout=sys.stdout):
                 write(
                     "cancelled"
                     if app.cancel_transfer()
+                    else "no active incoming transfer"
+                )
+            elif command == "pause":
+                write(
+                    "pausing"
+                    if app.pause_transfer()
                     else "no active incoming transfer"
                 )
             elif command == "retry":

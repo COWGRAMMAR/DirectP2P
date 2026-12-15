@@ -353,8 +353,23 @@ class Application:
 
         transfer = detail.transfer
         if transfer.direction != "outgoing":
-            # An incoming session resumes when the sender reconnects; the
-            # receiver cannot open that connection itself.
+            with self._lock:
+                direction = self._active_direction
+                active_id = self._active_transfer_id
+                control = self._control
+            if (
+                direction == "incoming"
+                and active_id == transfer_id
+                and control is not None
+                and transfer.session_state == SessionState.Paused
+            ):
+                decision = control.get("decision")
+                if decision is not None:
+                    decision["value"] = "resume"
+                    decision["event"].set()
+                    return True
+            # An incoming session without a live pause resumes when the
+            # sender reconnects; the receiver cannot open that connection.
             return False
         if transfer.session_state not in (
             SessionState.Paused,
@@ -529,6 +544,7 @@ class Application:
         transfer_id = header.get("transfer_id")
         control = {
             "cancel_event": threading.Event(),
+            "pause_event": threading.Event(),
             "decision": {"event": threading.Event(), "value": None},
         }
         with self._lock:
@@ -671,6 +687,19 @@ class Application:
             pending["decision"] = decision
             pending["event"].set()
             return True
+
+    def pause_transfer(self):
+        with self._lock:
+            direction = self._active_direction
+            control = self._control
+            started = self._storage is not None
+        if direction != "incoming" or control is None or not started:
+            return False
+        event = control.get("pause_event")
+        if event is None:
+            return False
+        event.set()
+        return True
 
     def cancel_transfer(self):
         with self._lock:
