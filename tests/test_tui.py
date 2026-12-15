@@ -1,0 +1,107 @@
+import unittest
+
+from src.tui.app import DirectP2PApp, HistoryScreen, SendScreen
+
+
+class FakeApplication:
+    def __init__(self):
+        self.devices = []
+        self.calls = []
+
+    def subscribe_events(self, callback):
+        self.callback = callback
+
+        def unsubscribe():
+            pass
+
+        return unsubscribe
+
+    def get_devices(self):
+        return self.devices
+
+    def get_transfer_status(self):
+        return {
+            "busy": False,
+            "direction": None,
+            "transfer_id": None,
+            "pending_offer": None,
+            "pending_conflict": None,
+            "session": None,
+            "last_error": None,
+        }
+
+    def get_resumable_sessions(self):
+        return []
+
+    def get_transfer_history(self):
+        return []
+
+    def accept_transfer(self):
+        return False
+
+    def reject_transfer(self):
+        return False
+
+    def cancel_transfer(self):
+        return False
+
+    def retry_file(self):
+        return False
+
+    def skip_file(self):
+        return False
+
+    def resolve_conflict(self, choice):
+        return False
+
+    def send_files(self, device_id, paths):
+        self.calls.append((device_id, paths))
+
+    def resume_transfer(self, transfer_id, file_id=None):
+        return False
+
+
+class TuiSmokeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_peer_table_lists_devices(self):
+        fake = FakeApplication()
+        fake.devices = [
+            {
+                "device_id": "peer-1",
+                "device_name": "Laptop B",
+                "ip": "192.168.1.2",
+                "tcp_port": 38471,
+                "online": True,
+            }
+        ]
+        app = DirectP2PApp(fake)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            table = app.query_one("#peers")
+            self.assertEqual(table.row_count, 1)
+
+    async def test_keys_open_modal_screens(self):
+        fake = FakeApplication()
+        fake.devices = [
+            {
+                "device_id": "peer-1",
+                "device_name": "Laptop B",
+                "ip": "192.168.1.2",
+                "tcp_port": 38471,
+                "online": True,
+            }
+        ]
+        app = DirectP2PApp(fake)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await pilot.press("s")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, SendScreen)
+            await pilot.press("escape")
+            await pilot.pause()
+            await pilot.press("h")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, HistoryScreen)
+
+
+if __name__ == "__main__":
+    unittest.main()

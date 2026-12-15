@@ -1294,5 +1294,102 @@ class ApplicationTestCase(unittest.TestCase):
             self.app.resume_transfer(transfer_id)
 
 
+class ConflictWiringTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root = Path(self._tmp.name)
+        self.receive_dir = root / "received"
+        self.app = Application(
+            root / "history.db",
+            receive_dir=self.receive_dir,
+            tcp_port=free_port(),
+            discovery=FakeDiscovery(),
+        )
+        self.addCleanup(self._safe_shutdown)
+
+    def _safe_shutdown(self):
+        try:
+            self.app.shutdown()
+        except Exception:
+            pass
+
+    def test_resolve_conflict_without_pending_returns_false(self):
+        self.assertFalse(self.app.resolve_conflict("rename"))
+
+    def test_resolve_conflict_rejects_unknown_choice(self):
+        with self.assertRaises(ApplicationError):
+            self.app.resolve_conflict("replace")
+
+    def test_conflict_callback_returns_chosen_policy(self):
+        file = SimpleNamespace(file_id=str(uuid.uuid4()), name="a.txt")
+        result = []
+        worker = threading.Thread(
+            target=lambda: result.append(
+                self.app._on_conflict(file, Path(self.receive_dir) / "a.txt")
+            ),
+            daemon=True,
+        )
+        worker.start()
+        self.assertTrue(wait_until(lambda: self.app._pending_conflict is not None))
+        self.assertTrue(self.app.resolve_conflict("overwrite"))
+        worker.join(timeout=5)
+        self.assertEqual(result, ["overwrite"])
+
+    def test_conflict_callback_defaults_to_rename_on_timeout(self):
+        self.app.APPROVAL_TIMEOUT = 0.05
+        file = SimpleNamespace(file_id=str(uuid.uuid4()), name="a.txt")
+        policy = self.app._on_conflict(file, Path(self.receive_dir) / "a.txt")
+        self.assertEqual(policy, "rename")
+
+
+class AllowlistTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.allowed = self.root / "allowed"
+        self.allowed.mkdir()
+        self.discovery = FakeDiscovery()
+        self.app = Application(
+            self.root / "history.db",
+            receive_dir=self.root / "received",
+            tcp_port=free_port(),
+            discovery=self.discovery,
+            allowed_dirs=[str(self.allowed)],
+        )
+        self.addCleanup(self._safe_shutdown)
+
+    def _safe_shutdown(self):
+        try:
+            self.app.shutdown()
+        except Exception:
+            pass
+
+    def test_blocks_file_outside_allowed_dirs(self):
+        self.app.start()
+        peer = str(uuid.uuid4())
+        self.discovery.peers[peer] = {
+            "device_name": "peer",
+            "ip": "127.0.0.1",
+            "tcp_port": free_port(),
+            "online": True,
+            "last_seen": 0,
+        }
+        outside = self.root / "outside.txt"
+        outside.write_bytes(b"x")
+        with self.assertRaises(ApplicationError):
+            self.app.send_files(peer, [str(outside)])
+        self.assertFalse(self.app.is_busy())
+
+    def test_allows_file_inside_allowed_dirs(self):
+        from src.app import _is_within_any
+
+        inside = self.allowed / "ok.txt"
+        inside.write_bytes(b"x")
+        self.assertTrue(_is_within_any(str(inside), [str(self.allowed)]))
+        self.assertFalse(_is_within_any(str(self.root / "nope.txt"), [str(self.allowed)]))
+
+
 if __name__ == "__main__":
     unittest.main()

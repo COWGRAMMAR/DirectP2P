@@ -8,4 +8,5 @@
 | [transfer-engine-api.md](transfer-engine-api.md) | Referensi API mesin transfer |
 | [transfer-engine-guide.md](transfer-engine-guide.md) | Panduan pengguna mesin transfer |
 | [storage-contract.md](storage-contract.md) | Kontrak lapisan penyimpanan |
+| [engineering-3-summary.md](engineering-3-summary.md) | Ringkasan P2P dan pembagian kerja Engineer 3 |
 | [lan-test.md](lan-test.md) | Catatan pengujian LAN |

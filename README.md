@@ -83,6 +83,12 @@ Atau jalankan langsung:
 python -m src.main
 ```
 
+Antarmuka TUI:
+
+```bash
+python -m src.main --tui
+```
+
 Verifikasi hasil penyiapan:
 
 ```bash

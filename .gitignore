@@ -235,3 +235,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# DirectP2P runtime data
+data/

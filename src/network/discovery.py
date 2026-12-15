@@ -114,6 +114,12 @@ class DiscoveryService:
                 data, addr = sock.recvfrom(MAX_DATAGRAM + 1)
             except socket.timeout:
                 continue
+            except OSError:
+                # stop() closes the socket while recvfrom is blocked;
+                # Windows reports that as WinError 10038.
+                if self._stop.is_set():
+                    break
+                raise
             self.handle_datagram(data, addr, sock)
 
     def send_discover(self, sock):

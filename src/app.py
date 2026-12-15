@@ -46,6 +46,23 @@ def _resolve_device_name(override):
     )
 
 
+def _normalize_allowed_dirs(allowed_dirs):
+    if allowed_dirs is None:
+        return None
+    return [os.path.realpath(path) for path in allowed_dirs]
+
+
+def _is_within_any(path, roots):
+    target = os.path.realpath(path)
+    for root in roots:
+        try:
+            if os.path.commonpath([target, root]) == root:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 class Application:
     APPROVAL_TIMEOUT = 15
     POLL_INTERVAL = 1.0
@@ -58,6 +75,7 @@ class Application:
         device_name=None,
         tcp_port=38471,
         discovery=None,
+        allowed_dirs=None,
         now_ns=time.time_ns,
     ):
         self._db_path = db_path
@@ -65,6 +83,7 @@ class Application:
         self._device_name = device_name
         self._tcp_port = tcp_port
         self._injected_discovery = discovery
+        self._allowed_dirs = _normalize_allowed_dirs(allowed_dirs)
         self._now_ns = now_ns
 
         self._lock = threading.Lock()
@@ -82,6 +101,7 @@ class Application:
         self._active_transfer_id = None
         self._outgoing_socket = None
         self._pending = None
+        self._pending_conflict = None
         self._control = None
         self._last_error = None
 
@@ -155,6 +175,10 @@ class Application:
             if pending is not None:
                 pending["decision"] = False
                 pending["event"].set()
+            pending_conflict = self._pending_conflict
+            if pending_conflict is not None:
+                pending_conflict["decision"] = "skip"
+                pending_conflict["event"].set()
             conn = self._active_conn
             sock = self._outgoing_socket
             control = self._control
@@ -205,6 +229,7 @@ class Application:
             self._outgoing_socket = None
             self._active_direction = None
             self._pending = None
+            self._pending_conflict = None
             self._control = None
 
     @staticmethod
@@ -288,6 +313,14 @@ class Application:
         paths = list(paths)
         if not paths or not all(os.path.isfile(p) for p in paths):
             raise ApplicationError("file paths must be existing files")
+
+        allowed = self._allowed_dirs
+        if allowed is not None:
+            outside = [p for p in paths if not _is_within_any(p, allowed)]
+            if outside:
+                raise ApplicationError(
+                    "path outside allowed directories: " + outside[0]
+                )
 
         if not self._claim("outgoing"):
             raise BusyError("a transfer session is already active")
@@ -510,7 +543,7 @@ class Application:
                 device_id=self._device_id,
                 base_dir=self._receive_dir,
                 approve=self._approve,
-                on_name_conflict=lambda file, dest: "rename",
+                on_name_conflict=self._on_conflict,
                 now_ns=self._now_ns,
                 control=control,
                 peer_name=lambda sender_id: next(
@@ -587,6 +620,43 @@ class Application:
             self._pending = None
         return bool(decision)
 
+    def _on_conflict(self, file, destination):
+        pending = {
+            "file_id": file.file_id,
+            "name": file.name,
+            "destination": str(destination),
+            "event": threading.Event(),
+            "decision": None,
+        }
+        with self._lock:
+            self._pending_conflict = pending
+        self._emit(
+            "conflict_received",
+            {
+                "file_id": file.file_id,
+                "name": file.name,
+                "destination": str(destination),
+            },
+        )
+        pending["event"].wait(self.APPROVAL_TIMEOUT)
+        with self._lock:
+            decision = pending["decision"]
+            self._pending_conflict = None
+        if decision in ("overwrite", "rename", "skip"):
+            return decision
+        return "rename"
+
+    def resolve_conflict(self, choice):
+        if choice not in ("overwrite", "rename", "skip"):
+            raise ApplicationError("conflict choice must be overwrite, rename, or skip")
+        with self._lock:
+            pending = self._pending_conflict
+            if pending is None:
+                return False
+            pending["decision"] = choice
+            pending["event"].set()
+            return True
+
     def accept_transfer(self):
         return self._decide(True)
 
@@ -657,6 +727,7 @@ class Application:
             direction = self._active_direction
             transfer_id = self._active_transfer_id
             pending = self._pending
+            pending_conflict = self._pending_conflict
             last_error = self._last_error
             started = self._storage is not None
 
@@ -666,6 +737,14 @@ class Application:
                 "transfer_id": pending["transfer_id"],
                 "peer_device_id": pending["peer_device_id"],
                 "files": [f["name"] for f in pending["files"]],
+            }
+
+        conflict = None
+        if pending_conflict is not None:
+            conflict = {
+                "file_id": pending_conflict["file_id"],
+                "name": pending_conflict["name"],
+                "destination": pending_conflict["destination"],
             }
 
         session = None
@@ -684,6 +763,7 @@ class Application:
             "direction": direction,
             "transfer_id": transfer_id,
             "pending_offer": pending_offer,
+            "pending_conflict": conflict,
             "session": session,
             "last_error": last_error,
         }
