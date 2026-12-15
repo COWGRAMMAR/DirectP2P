@@ -1,8 +1,29 @@
+import os
+import shlex
+
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
-from textual.screen import ModalScreen
+from textual.screen import ModalScreen, Screen
 from textual.widgets import Button, DataTable, Footer, Header, Input, Label, RichLog, Static
+
+HELP = (
+    "commands: help | devices | send <path> [path...] | send --pick | accept | reject | "
+    "conflict <overwrite|rename|skip> | cancel | pause | retry | skip | "
+    "resume <transfer-id> [file-id] | pending | status | history [n] | back | quit"
+)
+
+
+def _split_command(line):
+    if os.name == "nt":
+        parts = shlex.split(line, posix=False)
+        return [
+            token[1:-1]
+            if len(token) >= 2 and token[0] == token[-1] and token[0] in "\"'"
+            else token
+            for token in parts
+        ]
+    return shlex.split(line)
 
 
 class OfferScreen(ModalScreen[bool]):
@@ -196,44 +217,400 @@ class InterruptedScreen(ModalScreen[None]):
         self.dismiss(None)
 
 
-class DirectP2PApp(App):
-    TITLE = "DirectP2P"
+class DeviceListScreen(Screen):
     BINDINGS = [
-        Binding("s", "send", "Send"),
-        Binding("y", "accept", "Accept"),
-        Binding("n", "reject", "Reject"),
-        Binding("x", "cancel", "Cancel"),
-        Binding("t", "retry", "Retry"),
-        Binding("k", "skip", "Skip"),
-        Binding("h", "history", "History"),
+        Binding("enter", "open_device", "Open"),
         Binding("r", "refresh", "Refresh"),
         Binding("q", "quit_app", "Quit"),
     ]
 
-    def __init__(self, application):
-        super().__init__()
-        self.application = application
-        self._devices = []
-        self._last_state = None
-
     def compose(self) -> ComposeResult:
         yield Header()
         yield Vertical(
-            Static("starting", id="status"),
+            Static("Connected devices", id="devices-title"),
             DataTable(id="peers", cursor_type="row"),
-            Static("no active transfer", id="transfer"),
-            RichLog(id="log", max_lines=200),
+            Static("select a device and press Enter", id="devices-hint"),
         )
         yield Footer()
 
     def on_mount(self):
         table = self.query_one("#peers", DataTable)
         table.add_columns("#", "Name", "IP", "Port", "Online")
-        self.application.subscribe_events(self._on_app_event)
-        self._refresh_peers()
+        self._refresh()
+        self.set_interval(1.0, self._refresh)
+
+    def _refresh(self):
+        self.app.refresh_devices()
+        devices = self.app.devices
+        table = self.query_one("#peers", DataTable)
+        table.clear()
+        for index, device in enumerate(devices, start=1):
+            table.add_row(
+                str(index),
+                device.get("device_name") or "",
+                device.get("ip") or "",
+                str(device.get("tcp_port") or ""),
+                "up" if device.get("online") else "down",
+            )
+        self.query_one("#devices-hint", Static).update(
+            "select a device and press Enter"
+            if devices
+            else "waiting for devices on the LAN"
+        )
+
+    def _selected_device(self):
+        table = self.query_one("#peers", DataTable)
+        index = table.cursor_row
+        if index is None or index < 0 or index >= len(self.app.devices):
+            return None
+        return self.app.devices[index]
+
+    def action_open_device(self):
+        device = self._selected_device()
+        if device is not None:
+            self.app.open_main(device)
+
+    def on_data_table_row_selected(self, event):
+        event.stop()
+        self.action_open_device()
+
+    def action_refresh(self):
+        self._refresh()
+
+    def action_quit_app(self):
+        self.app.exit()
+
+
+class MainScreen(Screen):
+    BINDINGS = [
+        Binding("s", "send", "Send"),
+        Binding("y", "accept", "Accept"),
+        Binding("n", "reject", "Reject"),
+        Binding("p", "pause", "Pause"),
+        Binding("x", "cancel", "Cancel"),
+        Binding("t", "retry", "Retry"),
+        Binding("k", "skip", "Skip"),
+        Binding("h", "history", "History"),
+        Binding("escape", "back", "Devices"),
+        Binding("q", "quit_app", "Quit"),
+    ]
+
+    def __init__(self, device):
+        super().__init__()
+        self.device = device
+        self._last_state = None
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Vertical(
+            Static(self._peer_label(), id="peer"),
+            Static("starting", id="status"),
+            Static("no active transfer", id="transfer"),
+            RichLog(id="log", max_lines=200),
+            Horizontal(
+                Button("Send", variant="primary", id="btn-send"),
+                Button("Accept", id="btn-accept"),
+                Button("Pause", id="btn-pause"),
+                Button("Devices", id="btn-back"),
+            ),
+            Input(placeholder="type a command, e.g. help | pause | resume <id>", id="command"),
+        )
+        yield Footer()
+
+    def _peer_label(self):
+        return "{} {}:{}".format(
+            self.device.get("device_name") or "peer",
+            self.device.get("ip") or "",
+            self.device.get("tcp_port") or "",
+        )
+
+    def on_mount(self):
         self._refresh_transfer()
         self.set_interval(1.0, self._refresh_transfer)
+
+    def write(self, text):
+        try:
+            self.query_one("#log", RichLog).write(text)
+        except Exception:
+            pass
+
+    def _refresh_transfer(self):
+        status = self.app.application.get_transfer_status()
+        session = status.get("session") or {}
+        conflict = status.get("pending_conflict")
+        offer = status.get("pending_offer")
+        if conflict:
+            text = "conflict: {}".format(conflict.get("name"))
+        elif offer:
+            text = "offer pending from {}".format(offer.get("peer_device_id"))
+        elif session:
+            files = session.get("files") or []
+            total = sum(f.get("size_bytes") or 0 for f in files)
+            done = sum(f.get("offset_bytes") or 0 for f in files)
+            percent = 100 if total == 0 else int(done / total * 100)
+            text = "{} {}% ({}/{})".format(
+                session.get("session_state"), percent, done, total
+            )
+        else:
+            text = "no active transfer"
+        try:
+            self.query_one("#transfer", Static).update(text)
+            self.query_one("#status", Static).update(
+                "busy={} direction={} error={}".format(
+                    status.get("busy"),
+                    status.get("direction") or "-",
+                    status.get("last_error") or "-",
+                )
+            )
+        except Exception:
+            pass
+
+    def on_button_pressed(self, event):
+        button_id = event.button.id
+        if button_id == "btn-send":
+            self.action_send()
+        elif button_id == "btn-accept":
+            self.action_accept()
+        elif button_id == "btn-pause":
+            self.action_pause()
+        elif button_id == "btn-back":
+            self.action_back()
+
+    def on_input_submitted(self, event):
+        if event.input.id != "command":
+            return
+        line = event.value.strip()
+        event.input.value = ""
+        self.run_command(line)
+
+    def run_command(self, line):
+        try:
+            parts = _split_command(line)
+        except ValueError as exc:
+            self.write("bad input: {}".format(exc))
+            return
+        if not parts:
+            return
+        command, args = parts[0], parts[1:]
+        app = self.app.application
+        try:
+            if command == "help":
+                self.write(HELP)
+            elif command == "devices":
+                self._command_devices()
+            elif command == "send":
+                self._command_send(args)
+            elif command == "accept":
+                self.write("accepted" if app.accept_transfer() else "no pending offer")
+            elif command == "reject":
+                self.write("rejected" if app.reject_transfer() else "no pending offer")
+            elif command == "conflict":
+                if not args or args[0] not in ("overwrite", "rename", "skip"):
+                    self.write("usage: conflict <overwrite|rename|skip>")
+                else:
+                    self.write(
+                        "conflict resolved"
+                        if app.resolve_conflict(args[0])
+                        else "no pending conflict"
+                    )
+            elif command == "cancel":
+                self.write(
+                    "cancelled"
+                    if app.cancel_transfer()
+                    else "no active incoming transfer"
+                )
+            elif command == "pause":
+                self.write(
+                    "pausing"
+                    if app.pause_transfer()
+                    else "no active incoming transfer"
+                )
+            elif command == "retry":
+                self.write("retry requested" if app.retry_file() else "no failed file")
+            elif command == "skip":
+                self.write("skip requested" if app.skip_file() else "no failed file")
+            elif command == "resume":
+                if not args:
+                    self.write("usage: resume <transfer-id> [file-id]")
+                else:
+                    file_id = args[1] if len(args) > 1 else None
+                    resumed = app.resume_transfer(args[0], file_id)
+                    self.write(
+                        "resuming"
+                        if resumed
+                        else "incoming session resumes when the sender reconnects"
+                    )
+            elif command == "pending":
+                self._command_pending()
+            elif command == "status":
+                self._command_status()
+            elif command == "history":
+                self.action_history()
+            elif command == "back":
+                self.action_back()
+            elif command == "quit":
+                self.app.exit()
+            else:
+                self.write("unknown command: {}".format(command))
+        except Exception as exc:
+            self.write(str(exc))
+
+    def _command_devices(self):
+        devices = self.app.application.get_devices()
+        if not devices:
+            self.write("no devices")
+            return
+        for index, device in enumerate(devices, start=1):
+            self.write(
+                "{}. {} {}:{} online={}".format(
+                    index,
+                    device.get("device_name"),
+                    device.get("ip"),
+                    device.get("tcp_port"),
+                    device.get("online"),
+                )
+            )
+
+    def _command_send(self, args):
+        paths = args
+        if paths == ["--pick"]:
+            try:
+                from src.picker import pick_files
+
+                paths = pick_files()
+            except Exception as exc:
+                self.write("file picker unavailable: {}".format(exc))
+                return
+            if not paths:
+                self.write("no files selected")
+                return
+        elif not paths:
+            self.write("usage: send <path> [path...] | send --pick")
+            return
+        try:
+            self.app.application.send_files(self.device["device_id"], paths)
+            self.write(
+                "sending {} file(s) to {}".format(
+                    len(paths), self.device.get("device_name")
+                )
+            )
+        except Exception as exc:
+            self.write(str(exc))
+
+    def _command_pending(self):
+        pending = self.app.application.get_transfer_status().get("pending_offer")
+        if not pending:
+            self.write("no pending offer")
+            return
+        self.write(
+            "pending transfer={} from={} files={}".format(
+                pending.get("transfer_id"),
+                pending.get("peer_device_id"),
+                len(pending.get("files") or []),
+            )
+        )
+
+    def _command_status(self):
+        status = self.app.application.get_transfer_status()
+        session = status.get("session") or {}
+        self.write("busy: {}".format(status.get("busy")))
+        self.write("direction: {}".format(status.get("direction") or "-"))
+        self.write("transfer: {}".format(status.get("transfer_id") or "-"))
+        self.write("state: {}".format(session.get("session_state") or "-"))
+        conflict = status.get("pending_conflict")
+        if conflict:
+            self.write(
+                "pending_conflict: {} at {}".format(
+                    conflict.get("name"), conflict.get("destination")
+                )
+            )
+        self.write("last_error: {}".format(status.get("last_error") or "-"))
+
+    def action_send(self):
+        def done(paths):
+            if not paths:
+                return
+            try:
+                self.app.application.send_files(self.device["device_id"], paths)
+                self.write(
+                    "sending {} file(s) to {}".format(
+                        len(paths), self.device.get("device_name")
+                    )
+                )
+            except Exception as exc:
+                self.write(str(exc))
+
+        self.app.push_screen(
+            SendScreen(self.device.get("device_name") or "peer"), done
+        )
+
+    def action_accept(self):
+        if not self.app.application.accept_transfer():
+            self.write("no pending offer")
+
+    def action_reject(self):
+        if not self.app.application.reject_transfer():
+            self.write("no pending offer")
+
+    def action_pause(self):
+        if not self.app.application.pause_transfer():
+            self.write("no active incoming transfer")
+
+    def action_cancel(self):
+        if not self.app.application.cancel_transfer():
+            self.write("no active incoming transfer")
+
+    def action_retry(self):
+        if not self.app.application.retry_file():
+            self.write("no failed file")
+
+    def action_skip(self):
+        if not self.app.application.skip_file():
+            self.write("no failed file")
+
+    def action_history(self):
+        screen = HistoryScreen()
+        screen._records = self.app.application.get_transfer_history()
+        self.app.push_screen(screen)
+
+    def action_back(self):
+        self.app.open_devices()
+
+    def action_quit_app(self):
+        self.app.exit()
+
+
+class DirectP2PApp(App):
+    TITLE = "DirectP2P"
+    BINDINGS = [Binding("q", "quit_app", "Quit")]
+
+    def __init__(self, application):
+        super().__init__()
+        self.application = application
+        self.devices = []
+        self.main_screen = None
+
+    def on_mount(self):
+        self.application.subscribe_events(self._on_app_event)
+        self.refresh_devices()
+        self.open_devices()
         self._check_interrupted()
+
+    def refresh_devices(self):
+        self.devices = self.application.get_devices()
+        return self.devices
+
+    def open_devices(self):
+        if isinstance(self.screen, MainScreen):
+            self.pop_screen()
+            self.main_screen = None
+            return
+        if not isinstance(self.screen, DeviceListScreen):
+            self.push_screen(DeviceListScreen())
+
+    def open_main(self, device):
+        self.main_screen = MainScreen(device)
+        self.push_screen(self.main_screen)
 
     def _call(self, func, *args):
         try:
@@ -245,23 +622,23 @@ class DirectP2PApp(App):
         self._call(self._handle_event, event)
 
     def _handle_event(self, event):
-        log = self.query_one("#log", RichLog)
         if event.kind == "peers_changed":
-            self._refresh_peers()
-        elif event.kind == "offer_received":
-            log.write("offer from {}".format(event.data.get("peer_device_id")))
+            self.refresh_devices()
+            if isinstance(self.screen, DeviceListScreen):
+                self.screen._refresh()
+            return
+        if event.kind == "offer_received":
             self._ask_offer(event.data)
-        elif event.kind == "conflict_received":
+            return
+        if event.kind == "conflict_received":
             self._ask_conflict(event.data)
-        elif event.kind == "transfer_updated":
-            self._refresh_transfer()
-        elif event.kind == "transfer_finished":
-            log.write(
+            return
+        if event.kind == "transfer_finished" and self.main_screen is not None:
+            self.main_screen.write(
                 "finished {} error={}".format(
                     event.data.get("direction"), event.data.get("error") or "-"
                 )
             )
-            self._refresh_transfer()
 
     def _ask_offer(self, data):
         def done(accepted):
@@ -287,105 +664,10 @@ class DirectP2PApp(App):
             ConflictScreen(data.get("name"), data.get("destination")), done
         )
 
-    def _refresh_peers(self):
-        self._devices = self.application.get_devices()
-        table = self.query_one("#peers", DataTable)
-        table.clear()
-        for index, device in enumerate(self._devices, start=1):
-            table.add_row(
-                str(index),
-                device.get("device_name") or "",
-                device.get("ip") or "",
-                str(device.get("tcp_port") or ""),
-                "up" if device.get("online") else "down",
-            )
-
-    def _refresh_transfer(self):
-        status = self.application.get_transfer_status()
-        session = status.get("session") or {}
-        conflict = status.get("pending_conflict")
-        offer = status.get("pending_offer")
-        if conflict:
-            text = "conflict: {}".format(conflict.get("name"))
-        elif offer:
-            text = "offer pending from {}".format(offer.get("peer_device_id"))
-        elif session:
-            files = session.get("files") or []
-            total = sum(f.get("size_bytes") or 0 for f in files)
-            done = sum(f.get("offset_bytes") or 0 for f in files)
-            percent = 100 if total == 0 else int(done / total * 100)
-            text = "{} {}% ({}/{})".format(
-                session.get("session_state"), percent, done, total
-            )
-        else:
-            text = "no active transfer"
-        self.query_one("#transfer", Static).update(text)
-        self.query_one("#status", Static).update(
-            "busy={} direction={} error={}".format(
-                status.get("busy"),
-                status.get("direction") or "-",
-                status.get("last_error") or "-",
-            )
-        )
-
     def _check_interrupted(self):
         sessions = self.application.get_resumable_sessions()
         if sessions:
             self.push_screen(InterruptedScreen(sessions))
-
-    def _selected_peer(self):
-        table = self.query_one("#peers", DataTable)
-        index = table.cursor_row
-        if index is None or index < 0 or index >= len(self._devices):
-            return None
-        return self._devices[index]
-
-    def action_refresh(self):
-        self._refresh_peers()
-
-    def action_send(self):
-        peer = self._selected_peer()
-        if peer is None:
-            self.query_one("#log", RichLog).write("select a peer first")
-            return
-
-        def done(paths):
-            if not paths:
-                return
-            try:
-                self.application.send_files(peer["device_id"], paths)
-                self.query_one("#log", RichLog).write(
-                    "sending {} file(s) to {}".format(len(paths), peer.get("device_name"))
-                )
-            except Exception as exc:
-                self.query_one("#log", RichLog).write(str(exc))
-
-        self.push_screen(SendScreen(peer.get("device_name") or "peer"), done)
-
-    def action_accept(self):
-        if not self.application.accept_transfer():
-            self.query_one("#log", RichLog).write("no pending offer")
-
-    def action_reject(self):
-        if not self.application.reject_transfer():
-            self.query_one("#log", RichLog).write("no pending offer")
-
-    def action_cancel(self):
-        if not self.application.cancel_transfer():
-            self.query_one("#log", RichLog).write("no active incoming transfer")
-
-    def action_retry(self):
-        if not self.application.retry_file():
-            self.query_one("#log", RichLog).write("no failed file")
-
-    def action_skip(self):
-        if not self.application.skip_file():
-            self.query_one("#log", RichLog).write("no failed file")
-
-    def action_history(self):
-        screen = HistoryScreen()
-        screen._records = self.application.get_transfer_history()
-        self.push_screen(screen)
 
     def action_quit_app(self):
         self.exit()

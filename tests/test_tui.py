@@ -1,12 +1,21 @@
 import unittest
 
-from src.tui.app import DirectP2PApp, HistoryScreen, SendScreen
+from textual.widgets import Input
+
+from src.tui.app import (
+    DeviceListScreen,
+    DirectP2PApp,
+    HistoryScreen,
+    MainScreen,
+    SendScreen,
+)
 
 
 class FakeApplication:
     def __init__(self):
         self.devices = []
         self.calls = []
+        self.pauses = 0
 
     def subscribe_events(self, callback):
         self.callback = callback
@@ -45,6 +54,10 @@ class FakeApplication:
     def cancel_transfer(self):
         return False
 
+    def pause_transfer(self):
+        self.pauses += 1
+        return True
+
     def retry_file(self):
         return False
 
@@ -61,37 +74,48 @@ class FakeApplication:
         return False
 
 
+def _peer():
+    return {
+        "device_id": "peer-1",
+        "device_name": "Laptop B",
+        "ip": "192.168.1.2",
+        "tcp_port": 38471,
+        "online": True,
+    }
+
+
 class TuiSmokeTests(unittest.IsolatedAsyncioTestCase):
-    async def test_peer_table_lists_devices(self):
+    async def test_device_list_is_first_screen(self):
         fake = FakeApplication()
-        fake.devices = [
-            {
-                "device_id": "peer-1",
-                "device_name": "Laptop B",
-                "ip": "192.168.1.2",
-                "tcp_port": 38471,
-                "online": True,
-            }
-        ]
+        fake.devices = [_peer()]
         app = DirectP2PApp(fake)
         async with app.run_test() as pilot:
             await pilot.pause()
-            table = app.query_one("#peers")
+            self.assertIsInstance(app.screen, DeviceListScreen)
+            table = app.screen.query_one("#peers")
             self.assertEqual(table.row_count, 1)
 
-    async def test_keys_open_modal_screens(self):
+    async def test_selecting_device_opens_main_screen(self):
         fake = FakeApplication()
-        fake.devices = [
-            {
-                "device_id": "peer-1",
-                "device_name": "Laptop B",
-                "ip": "192.168.1.2",
-                "tcp_port": 38471,
-                "online": True,
-            }
-        ]
+        fake.devices = [_peer()]
         app = DirectP2PApp(fake)
         async with app.run_test() as pilot:
+            await pilot.pause()
+            table = app.screen.query_one("#peers")
+            table.focus()
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, MainScreen)
+            self.assertEqual(app.screen.device["device_id"], "peer-1")
+
+    async def test_keys_open_modal_screens_from_main(self):
+        fake = FakeApplication()
+        fake.devices = [_peer()]
+        app = DirectP2PApp(fake)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app.screen.query_one("#peers").focus()
+            await pilot.press("enter")
             await pilot.pause()
             await pilot.press("s")
             await pilot.pause()
@@ -101,6 +125,21 @@ class TuiSmokeTests(unittest.IsolatedAsyncioTestCase):
             await pilot.press("h")
             await pilot.pause()
             self.assertIsInstance(app.screen, HistoryScreen)
+
+    async def test_command_bar_calls_application(self):
+        fake = FakeApplication()
+        fake.devices = [_peer()]
+        app = DirectP2PApp(fake)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app.screen.query_one("#peers").focus()
+            await pilot.press("enter")
+            await pilot.pause()
+            command = app.screen.query_one("#command", Input)
+            command.focus()
+            await pilot.press("p", "a", "u", "s", "e", "enter")
+            await pilot.pause()
+            self.assertEqual(fake.pauses, 1)
 
 
 if __name__ == "__main__":

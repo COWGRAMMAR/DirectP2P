@@ -80,7 +80,7 @@ CLI memakai teks per baris. Cocok untuk uji cepat dan screenshot. Perintahnya an
 
 Pause manual dipicu dari sisi penerima. Setelah `pause`, penerima mengirim `PAUSE` di batas chunk, pengirim membalas `PAUSE_ACK`, sesi masuk status `Paused`. Perintah `resume <transfer-id>` di sisi penerima melanjutkan sesi yang sedang dijeda. Pause protokol adalah mekanisme internal yang sama, tetapi dipicu otomatis oleh penerima, bukan oleh user.
 
-TUI memakai layar penuh. Menampilkan tabel perangkat, status, progress, popup persetujuan, popup konflik, riwayat, dan peringatan transfer terputus. Tombol: `s` kirim, `y` terima, `n` tolak, `x` batal, `t` retry, `k` skip, `h` riwayat, `r` segarkan, `q` keluar.
+TUI memakai layar penuh. Saat dibuka, layar pertama menampilkan daftar perangkat yang terhubung. Pilih perangkat lalu tekan `Enter` untuk masuk tampilan utama. Tampilan utama berisi status, progress, log, tombol yang bisa diklik, dan bar perintah di bawah untuk mengetik perintah seperti di CLI. Pindah kembali ke daftar perangkat dengan `Esc`. Di layar daftar, tombol `r` menyegarkan dan `q` keluar. Di tampilan utama, tombol `s` kirim, `y` terima, `n` tolak, `p` jeda, `x` batal, `t` retry, `k` skip, `h` riwayat, `q` keluar.
 
 ## Cara menjalankan
 

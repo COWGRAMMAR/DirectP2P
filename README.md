@@ -89,6 +89,8 @@ Antarmuka TUI:
 python -m src.main --tui
 ```
 
+Layar pertama menampilkan daftar perangkat yang terhubung. Pilih perangkat lalu tekan `Enter` untuk masuk tampilan utama. Di tampilan utama ada bar perintah di bawah untuk mengetik perintah CLI (`help`, `send`, `pause`, `resume`, `history`, dan lainnya) sekaligus tombol yang bisa diklik.
+
 Verifikasi hasil penyiapan:
 
 ```bash
@@ -118,9 +120,26 @@ Bangun ulang setelah mengubah impor atau menambah modul. Simpan hasil build tera
 
 ### ⌨️ Pintasan Keyboard (TUI)
 
+Di layar daftar perangkat:
+
 | Pintasan | Tindakan |
 |----------|----------|
-| `Ctrl+C` | Hentikan aplikasi dengan baik |
+| `Enter` | Buka perangkat terpilih ke tampilan utama |
+| `r` | Segarkan daftar perangkat |
+| `q` | Keluar |
+
+Di tampilan utama:
+
+| Pintasan | Tindakan |
+|----------|----------|
+| `s` | Kirim file ke perangkat terpilih |
+| `y` / `n` | Terima / tolak tawaran masuk |
+| `p` | Jeda transfer masuk |
+| `x` | Batalkan transfer masuk |
+| `t` / `k` | Ulangi / lewati file gagal |
+| `h` | Riwayat transfer |
+| `Esc` | Kembali ke daftar perangkat |
+| `q` | Keluar |
 
 ## 📚 Dokumentasi
 
