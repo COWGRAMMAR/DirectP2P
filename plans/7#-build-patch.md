@@ -34,12 +34,14 @@ The Linux TUI hang is a TUI/collaborator issue, not part of this patch. Do not i
 
 ### B. Launch scripts (`launch.sh`, `launch.ps1`, `launch.bat`)
 - Run setup automatically before launching: `launch.sh` calls `setup.sh` once, then proceeds. Same for Windows launchers calling their setup counterparts. Remove the `Run setup first` failure path in favor of auto-setup.
+- Add `--no-build` support: `./launch.sh --no-build` skips setup and launches immediately. Useful when the environment is already set up and speed matters. Combine with `--tui` as `./launch.sh --no-build --tui`.
 - Add `--tui` support: `./launch.sh --tui` passes `--tui` to `python -m src.main`. Same for `launch.ps1` and `launch.bat`. Default remains CLI.
-- Idempotent setup is therefore required (item A), since launch now runs it every time.
+- Flags are parsed before dispatch; unknown flags print usage and exit 1. Flag order does not matter.
+- Idempotent setup is therefore required (item A), since launch now runs it every time unless `--no-build` is passed.
 - Do not commit executable-bit changes for `.sh` files. Keep modes as-is for safety. Instead, document that the user must run `chmod +x setup.sh launch.sh` (lowercase `x`, not capital `X`) before running the scripts on Linux.
 
 ### C. Documentation
-- `docs/build.md`: add `--tui` launch command and correct environment invocation.
+- `docs/build.md`: add `--tui` and `--no-build` launch flags with examples, plus correct environment invocation.
 - `docs/build.md`: add Linux notes (run `chmod +x setup.sh launch.sh` with lowercase `x` before first use; run `./script.sh`, do not source with `. script.sh` from fish).
 - `README.md`: already documents `--tui`; keep but align wording with build.md.
 - `docs/engineering-3-summary.md`: already documents `--tui`; no change needed.
@@ -51,8 +53,8 @@ The Linux TUI hang is a TUI/collaborator issue, not part of this patch. Do not i
 ## Definition of done
 
 - `setup.*` idempotent on rerun.
-- `launch.*` runs setup automatically before launch, starts CLI by default and TUI when `--tui` is passed, on Windows and Linux.
-- `docs/build.md` documents both CLI and TUI launch, plus the Linux `chmod +x` instruction and `./script.sh` execution note.
+- `launch.*` runs setup automatically before launch, starts CLI by default and TUI when `--tui` is passed, skips setup with `--no-build`, on Windows and Linux.
+- `docs/build.md` documents CLI, TUI, and `--no-build` launch modes, plus the Linux `chmod +x` instruction and `./script.sh` execution note.
 - No executable-bit changes committed for `.sh` files.
 - `python -m unittest discover -s tests -v` passes (allowing for known ephemeral-port reruns).
 
