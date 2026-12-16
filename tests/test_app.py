@@ -1,4 +1,5 @@
 import hashlib
+import os
 import socket
 import tempfile
 import threading
@@ -116,6 +117,34 @@ class ApplicationTestCase(unittest.TestCase):
         finally:
             storage.close()
 
+    def _session_dir(self, transfer_id):
+        storage = open_storage(self.db_path)
+        try:
+            return Path(storage.get_transfer_session(transfer_id).transfer.session_dir)
+        finally:
+            storage.close()
+
+    def _received_entries(self):
+        if not self.receive_dir.exists():
+            return []
+        return list(self.receive_dir.iterdir())
+
+    def test_set_receive_dir_creates_and_returns_absolute(self):
+        target = Path(self._tmp.name) / "chosen"
+        resolved = self.app.set_receive_dir(str(target))
+        self.assertEqual(Path(resolved), target)
+        self.assertTrue(target.is_dir())
+        self.assertEqual(self.app.get_receive_dir(), str(target))
+
+    def test_set_receive_dir_rejects_empty(self):
+        with self.assertRaises(ApplicationError):
+            self.app.set_receive_dir("")
+
+    def test_get_receive_dir_uses_env_override(self):
+        app = Application(self.db_path)
+        with mock.patch.dict(os.environ, {"DIRECTP2P_RECEIVE_DIR": "D:/chosen"}):
+            self.assertEqual(app.get_receive_dir(), "D:/chosen")
+
     def _events(self):
         events = []
         self.app.subscribe_events(events.append)
@@ -223,6 +252,77 @@ class ApplicationTestCase(unittest.TestCase):
                 )
                 ack, _ = recv_message(conn)
                 results.setdefault("acks", []).append(ack)
+                send_message(
+                    conn,
+                    {
+                        "type": "COMPLETE",
+                        "protocol_version": PROTOCOL_VERSION,
+                        "transfer_id": offer["transfer_id"],
+                        "file_id": entry["file_id"],
+                    },
+                )
+                done, _ = recv_message(conn)
+                results.setdefault("done", []).append(done)
+        except Exception as exc:
+            results["error"] = repr(exc)
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def _client_pausable_transfer(self, port, offer, payloads, results, go):
+        conn = None
+        try:
+            conn = socket.create_connection(("127.0.0.1", port), timeout=5)
+            conn.settimeout(10)
+            send_message(conn, offer)
+            accept, _ = recv_message(conn)
+            results["accept"] = accept
+            if accept.get("type") != "ACCEPT":
+                return
+            if not go.wait(5):
+                results["error"] = "go timeout"
+                return
+            for entry in offer["files"]:
+                data = payloads[entry["file_id"]]
+                send_message(
+                    conn,
+                    {
+                        "type": "CHUNK",
+                        "protocol_version": PROTOCOL_VERSION,
+                        "transfer_id": offer["transfer_id"],
+                        "file_id": entry["file_id"],
+                        "offset": 0,
+                        "payload_size": len(data),
+                    },
+                    data,
+                )
+                header, _ = recv_message(conn)
+                results.setdefault("responses", []).append(header.get("type"))
+                if header.get("type") == "PAUSE":
+                    send_message(
+                        conn,
+                        {
+                            "type": "PAUSE_ACK",
+                            "protocol_version": PROTOCOL_VERSION,
+                            "transfer_id": offer["transfer_id"],
+                            "file_id": entry["file_id"],
+                            "offset": len(data),
+                        },
+                    )
+                    resume, _ = recv_message(conn)
+                    results["resume"] = resume
+                    if resume.get("type") != "RESUME":
+                        return
+                    send_message(
+                        conn,
+                        {
+                            "type": "RESUME_ACCEPT",
+                            "protocol_version": PROTOCOL_VERSION,
+                            "transfer_id": offer["transfer_id"],
+                            "file_id": entry["file_id"],
+                            "offset": len(data),
+                        },
+                    )
                 send_message(
                     conn,
                     {
@@ -424,7 +524,7 @@ class ApplicationTestCase(unittest.TestCase):
         self.assertTrue(
             wait_until(lambda: any(e.kind == "transfer_finished" for e in events))
         )
-        destination = self.receive_dir / transfer_id / "hello.txt"
+        destination = self._session_dir(transfer_id) / "hello.txt"
         self.assertEqual(destination.read_bytes(), data)
 
         storage = open_storage(self.db_path)
@@ -456,7 +556,7 @@ class ApplicationTestCase(unittest.TestCase):
         response = results.get("response", {})
         self.assertEqual(response.get("type"), "REJECT")
         self.assertEqual(response.get("reason"), "REJECTED")
-        self.assertFalse((self.receive_dir / transfer_id).exists())
+        self.assertEqual(self._received_entries(), [])
         self.assertTrue(wait_until(lambda: not self.app.is_busy()))
 
     def test_incoming_rejected_recorded(self):
@@ -481,7 +581,7 @@ class ApplicationTestCase(unittest.TestCase):
         self.assertTrue(self.app.reject_transfer())
         client.join(5)
         self.assertEqual(results.get("response", {}).get("reason"), "REJECTED")
-        self.assertFalse((self.receive_dir / transfer_id).exists())
+        self.assertEqual(self._received_entries(), [])
 
         storage = open_storage(self.db_path)
         try:
@@ -583,6 +683,60 @@ class ApplicationTestCase(unittest.TestCase):
         first.join(5)
         self.assertTrue(wait_until(lambda: not self.app.is_busy()))
 
+    def test_pause_transfer_requires_active_incoming(self):
+        self.app.start()
+        self.assertFalse(self.app.pause_transfer())
+
+    def test_pause_and_resume_incoming_transfer(self):
+        self.app.start()
+        receiver_id = self._device_id()
+        events = self._events()
+        sender_id = str(uuid.uuid4())
+        transfer_id = str(uuid.uuid4())
+        data = b"pause and resume me"
+        entry = file_entry("p.txt", data)
+        offer = make_offer(transfer_id, sender_id, receiver_id, [entry])
+        go = threading.Event()
+        results = {}
+        client = threading.Thread(
+            target=self._client_pausable_transfer,
+            args=(self.port, offer, {entry["file_id"]: data}, results, go),
+            daemon=True,
+        )
+        client.start()
+        self.assertTrue(
+            wait_until(
+                lambda: any(
+                    e.kind == "offer_received" and e.data["transfer_id"] == transfer_id
+                    for e in events
+                )
+            )
+        )
+        self.assertTrue(self.app.accept_transfer())
+        self.assertTrue(wait_until(lambda: results.get("accept")))
+        self.assertEqual(results["accept"].get("type"), "ACCEPT")
+        self.assertTrue(self.app.pause_transfer())
+        go.set()
+        self.assertTrue(
+            wait_until(
+                lambda: (self.app.get_transfer_status().get("session") or {}).get(
+                    "session_state"
+                )
+                == "Paused"
+            )
+        )
+        self.assertTrue(self.app.resume_transfer(transfer_id))
+        client.join(10)
+        self.assertNotIn("error", results)
+        self.assertEqual(results.get("resume", {}).get("type"), "RESUME")
+        destination = self._session_dir(transfer_id) / "p.txt"
+        self.assertTrue(
+            wait_until(
+                lambda: destination.exists() and destination.read_bytes() == data
+            )
+        )
+        self.assertTrue(wait_until(lambda: not self.app.is_busy()))
+
     def test_connection_drop_does_not_kill_app(self):
         self.app.start()
         receiver_id = self._device_id()
@@ -634,7 +788,7 @@ class ApplicationTestCase(unittest.TestCase):
         self.assertTrue(self.app.accept_transfer())
         good.join(5)
         self.assertEqual(good_results.get("accept", {}).get("type"), "ACCEPT")
-        destination = self.receive_dir / good_id / "good.txt"
+        destination = self._session_dir(good_id) / "good.txt"
         self.assertTrue(
             wait_until(
                 lambda: destination.exists() and destination.read_bytes() == data
@@ -1292,6 +1446,103 @@ class ApplicationTestCase(unittest.TestCase):
         self.app.start()
         with self.assertRaises(ApplicationError):
             self.app.resume_transfer(transfer_id)
+
+
+class ConflictWiringTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root = Path(self._tmp.name)
+        self.receive_dir = root / "received"
+        self.app = Application(
+            root / "history.db",
+            receive_dir=self.receive_dir,
+            tcp_port=free_port(),
+            discovery=FakeDiscovery(),
+        )
+        self.addCleanup(self._safe_shutdown)
+
+    def _safe_shutdown(self):
+        try:
+            self.app.shutdown()
+        except Exception:
+            pass
+
+    def test_resolve_conflict_without_pending_returns_false(self):
+        self.assertFalse(self.app.resolve_conflict("rename"))
+
+    def test_resolve_conflict_rejects_unknown_choice(self):
+        with self.assertRaises(ApplicationError):
+            self.app.resolve_conflict("replace")
+
+    def test_conflict_callback_returns_chosen_policy(self):
+        file = SimpleNamespace(file_id=str(uuid.uuid4()), name="a.txt")
+        result = []
+        worker = threading.Thread(
+            target=lambda: result.append(
+                self.app._on_conflict(file, Path(self.receive_dir) / "a.txt")
+            ),
+            daemon=True,
+        )
+        worker.start()
+        self.assertTrue(wait_until(lambda: self.app._pending_conflict is not None))
+        self.assertTrue(self.app.resolve_conflict("overwrite"))
+        worker.join(timeout=5)
+        self.assertEqual(result, ["overwrite"])
+
+    def test_conflict_callback_defaults_to_rename_on_timeout(self):
+        self.app.APPROVAL_TIMEOUT = 0.05
+        file = SimpleNamespace(file_id=str(uuid.uuid4()), name="a.txt")
+        policy = self.app._on_conflict(file, Path(self.receive_dir) / "a.txt")
+        self.assertEqual(policy, "rename")
+
+
+class AllowlistTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.allowed = self.root / "allowed"
+        self.allowed.mkdir()
+        self.discovery = FakeDiscovery()
+        self.app = Application(
+            self.root / "history.db",
+            receive_dir=self.root / "received",
+            tcp_port=free_port(),
+            discovery=self.discovery,
+            allowed_dirs=[str(self.allowed)],
+        )
+        self.addCleanup(self._safe_shutdown)
+
+    def _safe_shutdown(self):
+        try:
+            self.app.shutdown()
+        except Exception:
+            pass
+
+    def test_blocks_file_outside_allowed_dirs(self):
+        self.app.start()
+        peer = str(uuid.uuid4())
+        self.discovery.peers[peer] = {
+            "device_name": "peer",
+            "ip": "127.0.0.1",
+            "tcp_port": free_port(),
+            "online": True,
+            "last_seen": 0,
+        }
+        outside = self.root / "outside.txt"
+        outside.write_bytes(b"x")
+        with self.assertRaises(ApplicationError):
+            self.app.send_files(peer, [str(outside)])
+        self.assertFalse(self.app.is_busy())
+
+    def test_allows_file_inside_allowed_dirs(self):
+        from src.app import _is_within_any
+
+        inside = self.allowed / "ok.txt"
+        inside.write_bytes(b"x")
+        self.assertTrue(_is_within_any(str(inside), [str(self.allowed)]))
+        self.assertFalse(_is_within_any(str(self.root / "nope.txt"), [str(self.allowed)]))
 
 
 if __name__ == "__main__":

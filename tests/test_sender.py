@@ -820,15 +820,20 @@ class LifecycleTests(SenderTestBase):
             try:
                 deadline = time.time() + 5
                 record = None
+                session = None
                 while time.time() < deadline:
                     record = probe.get_transfer_file(header["file_id"])
-                    if record.file_state == FileState.Failed:
+                    session = probe.get_transfer_session(
+                        header["transfer_id"]
+                    ).transfer
+                    if (
+                        record.file_state == FileState.Failed
+                        and session.session_state == SessionState.Failed
+                    ):
                         break
                     time.sleep(0.01)
                 observed["file_state"] = record.file_state
-                observed["session_state"] = probe.get_transfer_session(
-                    header["transfer_id"]
-                ).transfer.session_state
+                observed["session_state"] = session.session_state
             finally:
                 probe.close()
             send_skip(conn, header["transfer_id"], header["file_id"])
@@ -1315,7 +1320,7 @@ class IntegrationTests(SenderTestBase):
         self.assertIsNotNone(detail)
         self.assertEqual(detail.transfer.session_state, SessionState.Completed)
         self.assertEqual(detail.files[0].file_state, FileState.Completed)
-        destination = recv_dir / result.transfer_id / "integ.bin"
+        destination = Path(detail.transfer.session_dir) / "integ.bin"
         self.assertEqual(destination.read_bytes(), data)
 
     def test_ack_timeout_both_peers_end_interrupted(self):
@@ -1391,7 +1396,10 @@ class IntegrationTests(SenderTestBase):
         self.assertEqual(detail.transfer.session_state, SessionState.Interrupted)
         self.assertEqual(detail.files[0].file_state, FileState.Interrupted)
         self.assertEqual(detail.files[0].offset_bytes, len(data))
-        part = recv_dir / transfer_id / (detail.files[0].file_id + ".part")
+        part = (
+            Path(detail.transfer.session_dir)
+            / (detail.files[0].file_id + ".part")
+        )
         self.assertEqual(part.read_bytes(), data)
 
 

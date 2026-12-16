@@ -2,13 +2,17 @@ import os
 import shlex
 import sys
 import threading
+import time
 
 from src.app import ApplicationError
 
 HELP = (
-    "commands: devices | send <peer-index> <path> [path...] | accept | reject | "
-    "cancel | retry | skip | resume <transfer-id> [file-id] | pending | status | "
-    "history [n] | help | quit"
+    "commands: devices | dest [path|--pick] | "
+    "send <peer-index> <path> [path...] | "
+    "send <peer-index> --pick | accept | reject | "
+    "conflict <overwrite|rename|skip> | cancel | pause | retry | skip | "
+    "resume <transfer-id> [file-id] | pending | status | history [n] | "
+    "help | quit"
 )
 
 
@@ -34,6 +38,10 @@ def _format_event(event):
             data.get("transfer_id"),
             len(data.get("files") or []),
         )
+    if event.kind == "conflict_received":
+        return "[event] name conflict: {} already exists at {}".format(
+            data.get("name"), data.get("destination")
+        )
     if event.kind == "transfer_updated":
         session = data.get("session") or {}
         return "[event] transfer {} state={}".format(
@@ -46,6 +54,22 @@ def _format_event(event):
             data.get("error") or "-",
         )
     return None
+
+
+def _format_progress(session, state):
+    files = session.get("files") or []
+    total = sum(f.get("size_bytes") or 0 for f in files)
+    done = sum(f.get("offset_bytes") or 0 for f in files)
+    transfer_id = session.get("transfer_id")
+    now = time.monotonic()
+    start = state.setdefault(transfer_id, now)
+    elapsed = max(now - start, 1e-9)
+    speed = done / elapsed
+    percent = 100.0 if total == 0 else min(done / total * 100.0, 100.0)
+    eta = 0.0 if speed == 0 or done >= total else (total - done) / speed
+    return "[progress] transfer {} {:.0f}% {:.1f} KiB/s eta {:.0f}s".format(
+        transfer_id, percent, speed / 1024.0, eta
+    )
 
 
 def _cmd_devices(app, write):
@@ -67,7 +91,7 @@ def _cmd_devices(app, write):
 
 def _cmd_send(app, args, write):
     if len(args) < 2:
-        write("usage: send <peer-index> <path> [path...]")
+        write("usage: send <peer-index> <path> [path...] | send <peer-index> --pick")
         return
     try:
         index = int(args[0])
@@ -79,8 +103,45 @@ def _cmd_send(app, args, write):
         write("no peer at index {}".format(index))
         return
     device = devices[index - 1]
-    app.send_files(device["device_id"], args[1:])
-    write("sending {} file(s) to {}".format(len(args) - 1, device.get("device_name")))
+    paths = args[1:]
+    if paths == ["--pick"]:
+        try:
+            from src.picker import pick_files
+
+            paths = pick_files()
+        except Exception as exc:
+            write("file picker unavailable: {}".format(exc))
+            return
+        if not paths:
+            write("no files selected")
+            return
+    app.send_files(device["device_id"], paths)
+    write("sending {} file(s) to {}".format(len(paths), device.get("device_name")))
+
+
+def _cmd_dest(app, args, write):
+    if not args:
+        write("destination: {}".format(app.get_receive_dir()))
+        return
+    if args[0] == "--pick":
+        try:
+            from src.picker import pick_directory
+
+            selected = pick_directory()
+        except Exception as exc:
+            write("folder picker unavailable: {}".format(exc))
+            return
+        if not selected:
+            write("no folder selected")
+            return
+        path = selected
+    elif len(args) == 1:
+        path = args[0]
+    else:
+        write("usage: dest [path|--pick]")
+        return
+    resolved = app.set_receive_dir(path)
+    write("destination: {}".format(resolved))
 
 
 def _cmd_pending(app, write):
@@ -104,6 +165,14 @@ def _cmd_status(app, write):
     write("direction: {}".format(status.get("direction") or "-"))
     write("transfer: {}".format(status.get("transfer_id") or "-"))
     write("state: {}".format(session.get("session_state") or "-"))
+    write("destination: {}".format(app.get_receive_dir()))
+    conflict = status.get("pending_conflict")
+    if conflict:
+        write(
+            "pending_conflict: {} at {}".format(
+                conflict.get("name"), conflict.get("destination")
+            )
+        )
     write("last_error: {}".format(status.get("last_error") or "-"))
 
 
@@ -129,6 +198,7 @@ def _cmd_history(app, args, write):
 
 def run_cli(app, *, stdin=sys.stdin, stdout=sys.stdout):
     lock = threading.Lock()
+    progress_state = {}
 
     def write(line):
         with lock:
@@ -136,6 +206,9 @@ def run_cli(app, *, stdin=sys.stdin, stdout=sys.stdout):
             stdout.flush()
 
     def on_event(event):
+        if event.kind == "transfer_updated":
+            write(_format_progress(event.data.get("session") or {}, progress_state))
+            return
         line = _format_event(event)
         if line is not None:
             write(line)
@@ -161,16 +234,33 @@ def run_cli(app, *, stdin=sys.stdin, stdout=sys.stdout):
         try:
             if command == "devices":
                 _cmd_devices(app, write)
+            elif command == "dest":
+                _cmd_dest(app, args, write)
             elif command == "send":
                 _cmd_send(app, args, write)
             elif command == "accept":
                 write("accepted" if app.accept_transfer() else "no pending offer")
             elif command == "reject":
                 write("rejected" if app.reject_transfer() else "no pending offer")
+            elif command == "conflict":
+                if not args or args[0] not in ("overwrite", "rename", "skip"):
+                    write("usage: conflict <overwrite|rename|skip>")
+                else:
+                    write(
+                        "conflict resolved"
+                        if app.resolve_conflict(args[0])
+                        else "no pending conflict"
+                    )
             elif command == "cancel":
                 write(
                     "cancelled"
                     if app.cancel_transfer()
+                    else "no active incoming transfer"
+                )
+            elif command == "pause":
+                write(
+                    "pausing"
+                    if app.pause_transfer()
                     else "no active incoming transfer"
                 )
             elif command == "retry":

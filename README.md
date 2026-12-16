@@ -42,6 +42,8 @@ DirectP2P adalah aplikasi transfer file peer-to-peer melalui jaringan LAN yang d
 | 🛡️ Keamanan jalur | Pengirim dibatasi pada direktori yang diizinkan; penerima memvalidasi jalur tujuan |
 | 🧠 State machine | Status file dan sesi (`Pending`, `Transferring`, `Paused`, `Interrupted`, `Completed`, `Failed`, `Skipped`, `Cancelled`) |
 | ⏱️ Penanganan timeout | Timeout bernama 20 detik per operasi; tidak ada retry otomatis atau backoff |
+| 📁 Folder terima rapi | File masuk ke `~/Downloads/DirectP2P/<tanggal_jam>/` dengan file `<transfer-id>.txt` sebagai metadata |
+| 🎯 Pilih folder tujuan | Folder tujuan bisa diganti lewat perintah `dest`, tombol `Folder`, atau pemilih folder |
 
 ## 📥 Unduhan
 
@@ -83,6 +85,16 @@ Atau jalankan langsung:
 python -m src.main
 ```
 
+Antarmuka TUI:
+
+```bash
+python -m src.main --tui
+```
+
+Tanpa flag `--tui`, aplikasi berjalan sebagai CLI interaktif. Gunakan `--tui` untuk antarmuka terminal penuh. File yang diterima disimpan ke `~/Downloads/DirectP2P/<tanggal_jam>/` secara default; ubah lewat perintah `dest`, perintah `dest --pick`, atau tombol `Folder` di TUI.
+
+Layar pertama menampilkan daftar perangkat yang terhubung. Pilih perangkat lalu tekan `Enter` untuk masuk tampilan utama. Di tampilan utama ada bar perintah di bawah untuk mengetik perintah CLI (`help`, `send`, `dest`, `pause`, `resume`, `history`, dan lainnya) sekaligus tombol yang bisa diklik.
+
 Verifikasi hasil penyiapan:
 
 ```bash
@@ -112,9 +124,26 @@ Bangun ulang setelah mengubah impor atau menambah modul. Simpan hasil build tera
 
 ### ⌨️ Pintasan Keyboard (TUI)
 
+Di layar daftar perangkat:
+
 | Pintasan | Tindakan |
 |----------|----------|
-| `Ctrl+C` | Hentikan aplikasi dengan baik |
+| `Enter` | Buka perangkat terpilih ke tampilan utama |
+| `r` | Segarkan daftar perangkat |
+| `q` | Keluar |
+
+Di tampilan utama:
+
+| Pintasan | Tindakan |
+|----------|----------|
+| `s` | Kirim file ke perangkat terpilih |
+| `y` / `n` | Terima / tolak tawaran masuk |
+| `p` | Jeda transfer masuk |
+| `x` | Batalkan transfer masuk |
+| `t` / `k` | Ulangi / lewati file gagal |
+| `h` | Riwayat transfer |
+| `Esc` | Kembali ke daftar perangkat |
+| `q` | Keluar |
 
 ## 📚 Dokumentasi
 

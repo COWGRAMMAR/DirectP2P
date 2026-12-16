@@ -78,7 +78,7 @@ Application(
 ```
 
 - `db_path`: path database SQLite.
-- `receive_dir`: direktori tujuan file masuk. Default ditentukan `Receiver` (env `DIRECTP2P_RECEIVE_DIR` atau `~/Documents/DirectP2P`).
+- `receive_dir`: direktori tujuan file masuk. Default ditentukan `Receiver` (env `DIRECTP2P_RECEIVE_DIR` atau `~/Downloads/DirectP2P`).
 - `device_name`: override nama perangkat. Bila kosong, dipakai env `DIRECTP2P_DEVICE_NAME`, `COMPUTERNAME`, atau `"DirectP2P"`.
 - `tcp_port`: port listener TCP.
 - `discovery`: instance discovery yang diinject; default dibuat saat `start()`.
@@ -94,6 +94,15 @@ def is_busy(self) -> bool
 ```
 
 `start()` membuka Storage, menginisialisasi `device_id`, merekonsiliasi sesi `Transferring` menjadi `Interrupted`, menyalakan listener TCP dan discovery UDP, lalu menjalankan poller. Memanggil `start()` dua kali tidak berefek. Error yang bisa keluar: `PortUnavailable` (port TCP dipakai), `StorageError`, `OSError`. `shutdown()` menghentikan poller, listener, discovery, membatalkan sesi aktif, dan menutup Storage. Aman dipanggil saat tidak berjalan.
+
+#### Folder tujuan
+
+```python
+def set_receive_dir(self, path) -> str
+def get_receive_dir(self) -> str
+```
+
+`set_receive_dir(path)` membuat folder bila belum ada, menyimpan path absolut, dan mengembalikannya. `get_receive_dir()` mengembalikan folder aktif atau default `~/Downloads/DirectP2P`. Berlaku untuk transfer masuk berikutnya.
 
 `is_busy()` mengembalikan `True` bila ada sesi incoming atau outgoing aktif.
 
@@ -272,7 +281,7 @@ Hook constructor:
 - `part_writer(path, size_bytes, file_id) -> PartFileWriter`: default membuka `PartFileWriter`.
 - `peer_name(sender_id) -> str | None`: nama peer untuk metadata.
 - `control`: dict dengan `cancel_event`, `pause_event` (opsional), `decision` (`{"event", "value"}`). Default membuat ketiganya.
-- `base_dir`: default `DIRECTP2P_RECEIVE_DIR` atau `~/Documents/DirectP2P`.
+- `base_dir`: default `DIRECTP2P_RECEIVE_DIR` atau `~/Downloads/DirectP2P`.
 - `now_ns`: callable waktu nanodetik.
 
 `on_offer(header, conn)` adalah entry point yang dipanggil listener. Return `None` bila sukses, atau instance `Exception` bila gagal. Method ini tidak pernah melempar ke thread listener. `is_busy()` menunjukkan apakah sedang ada sesi incoming aktif.

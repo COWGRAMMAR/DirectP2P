@@ -126,6 +126,13 @@ class IntegrationTestCase(unittest.TestCase):
         finally:
             storage.close()
 
+    def session_dir(self, node, transfer_id):
+        storage = open_storage(node.db_path)
+        try:
+            return Path(storage.get_transfer_session(transfer_id).transfer.session_dir)
+        finally:
+            storage.close()
+
     def link(self, source, target):
         target_id = self.device_id(target)
         source.discovery.peers[target_id] = {
@@ -386,7 +393,7 @@ class IntegrationTestCase(unittest.TestCase):
         path = self.write_file("small.txt", payload)
         transfer_id = self.run_transfer(a, b, [path])
 
-        destination = b.receive_dir / transfer_id / "small.txt"
+        destination = self.session_dir(b, transfer_id) / "small.txt"
         self.assertEqual(destination.read_bytes(), payload)
         self.wait_completed(a, transfer_id)
         self.wait_completed(b, transfer_id)
@@ -405,7 +412,7 @@ class IntegrationTestCase(unittest.TestCase):
         path = self.write_file("large.bin", payload)
         transfer_id = self.run_transfer(a, b, [path])
 
-        destination = b.receive_dir / transfer_id / "large.bin"
+        destination = self.session_dir(b, transfer_id) / "large.bin"
         self.assertEqual(
             hashlib.sha256(destination.read_bytes()).hexdigest(),
             hashlib.sha256(payload).hexdigest(),
@@ -434,9 +441,9 @@ class IntegrationTestCase(unittest.TestCase):
         self.assertEqual(len(record.files), 3)
         for entry in record.files:
             self.assertEqual(entry.file_state, FileState.Completed)
-            self.assertTrue((b.receive_dir / transfer_id / entry.final_name).exists())
+            self.assertTrue((self.session_dir(b, transfer_id) / entry.final_name).exists())
             self.assertEqual(
-                (b.receive_dir / transfer_id / entry.final_name).read_bytes(),
+                (self.session_dir(b, transfer_id) / entry.final_name).read_bytes(),
                 payloads[entry.original_name],
             )
 
@@ -459,7 +466,7 @@ class IntegrationTestCase(unittest.TestCase):
         self.assertEqual(entry.sha256_verified, expected)
         self.assertEqual(
             hashlib.sha256(
-                (b.receive_dir / transfer_id / entry.final_name).read_bytes()
+                (self.session_dir(b, transfer_id) / entry.final_name).read_bytes()
             ).hexdigest(),
             expected,
         )
@@ -617,7 +624,7 @@ class IntegrationTestCase(unittest.TestCase):
             a, b, [self.write_file("after_drop.txt", b"recovered payload")]
         )
         self.wait_completed(b, transfer_id)
-        destination = b.receive_dir / transfer_id / "after_drop.txt"
+        destination = self.session_dir(b, transfer_id) / "after_drop.txt"
         self.assertEqual(destination.read_bytes(), b"recovered payload")
 
     # Lifecycle controls
@@ -639,7 +646,7 @@ class IntegrationTestCase(unittest.TestCase):
         completed = record.files[0]
         self.assertEqual(completed.file_state, FileState.Completed)
         self.assertEqual(
-            (b.receive_dir / transfer_id / completed.final_name).read_bytes(),
+            (self.session_dir(b, transfer_id) / completed.final_name).read_bytes(),
             first_payload,
         )
 
@@ -692,7 +699,7 @@ class IntegrationTestCase(unittest.TestCase):
 
         record = self.detail(b, transfer_id)
         entry = record.files[0]
-        destination = b.receive_dir / transfer_id / entry.final_name
+        destination = self.session_dir(b, transfer_id) / entry.final_name
         self.assertEqual(
             hashlib.sha256(destination.read_bytes()).hexdigest(),
             hashlib.sha256(payload).hexdigest(),
@@ -723,7 +730,7 @@ class IntegrationTestCase(unittest.TestCase):
         self.assertEqual(record.files[0].file_state, FileState.Skipped)
         self.assertEqual(record.files[1].file_state, FileState.Completed)
         self.assertEqual(record.transfer.session_state, SessionState.Completed)
-        destination = b.receive_dir / transfer_id / record.files[1].final_name
+        destination = self.session_dir(b, transfer_id) / record.files[1].final_name
         self.assertEqual(destination.read_bytes(), b"second payload")
 
     def test_integration_peers_in_sync_after_skip(self):
@@ -804,7 +811,7 @@ class IntegrationTestCase(unittest.TestCase):
         self.wait_completed(b2, transfer_id)
 
         record = self.detail(b2, transfer_id)
-        destination = b2.receive_dir / transfer_id / record.files[0].final_name
+        destination = self.session_dir(b2, transfer_id) / record.files[0].final_name
         self.assertEqual(destination.read_bytes(), payload)
 
 

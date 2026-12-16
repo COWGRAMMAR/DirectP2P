@@ -26,7 +26,9 @@ python -m src.main
 Overrides environment:
 
 - `DIRECTP2P_DB` menetukan path basis data SQLite. Nilai default adalah `data/history.db`.
-- `DIRECTP2P_RECEIVE_DIR` menetukan direktori terima. Nilai default adalah `Documents/DirectP2P`.
+- `DIRECTP2P_RECEIVE_DIR` menetukan direktori terima. Nilai default adalah `Downloads/DirectP2P`.
+- Folder tujuan juga bisa diganti saat aplikasi berjalan dengan perintah `dest <path>` atau `dest --pick`.
+- `DIRECTP2P_ALLOWED_DIRS` membatasi direktori sumber yang boleh dikirim, dipisah `os.pathsep` (`;` di Windows, `:` di Linux). Kosong berarti tanpa batas.
 
 Contoh peluncuran dengan override:
 
@@ -48,6 +50,8 @@ CLI mencetak `> ` untuk masukan. Ketik `help` untuk mencantumkan perintah. Ketik
 6. Ulangi transfer dengan tiga file dalam satu perintah pada perangkat A, misalnya `send 1 <file1> <file2> <file3>`. Terima pada perangkat B dan konfirmasi ketiga file tiba dengan byte yang cocok.
 7. Mulai offer lain dari A ke B dan jalankan `reject` pada B. Konfirmasi A melaporkan sesi ditolak dan tidak ada file yang tertulis.
 8. Mulai offer dari A ke B dan biarkan pending. Dari perangkat ketiga, atau salinan kedua aplikasi yang diarahkan ke B, kirim ke B. Konfirmasi percobaan kedua ditolak dengan BUSY. Lalu terima offer pertama dan konfirmasi selesai.
+9. Pause manual: mulai transfer file besar dari A ke B, lalu di B jalankan `pause` saat progress berjalan. Konfirmasi status menjadi `Paused` di kedua sisi. Di B jalankan `resume <transfer-id>`, lalu konfirmasi transfer selesai dan SHA-256 cocok.
+10. BUSY tanpa perangkat ketiga: saat offer dari A masih pending di B, jalankan `python scripts/busy_sender.py --host <ip-B>`. Script mengirim offer kedua dan harus mencetak `BUSY test passed`. Script memakai discovery unicast untuk mendapat `device_id` B.
 
 ## Hasil
 
@@ -63,6 +67,8 @@ Isi hasil aktual dan status selama uji nyata. Biarkan `belum dijalankan` dan `be
 | Beberapa file dalam satu sesi | Langkah 6 | Tiga file diterima dengan isi yang benar | Empat file berbeda berhasil dikirim dan diterima. | berhasil |
 | Tolak penawaran | Langkah 7 | Sesi ditolak dan tidak ada file tertulis | Penerima menolak penawaran dan tidak mendapatkan file. | berhasil |
 | BUSY saat sesi aktif | Langkah 8 | Percobaan kedua ditolak BUSY, sesi pertama selesai | Belum diuji karena tidak tersedia perangkat ketiga. | belum diverifikasi |
+| Pause manual lalu resume | Langkah 9 | Status `Paused`, lalu selesai dengan SHA-256 cocok | Belum dijalankan di LAN. | belum diverifikasi |
+| BUSY lewat script pengirim kedua | Langkah 10 | Script mencetak `BUSY test passed` | Belum dijalankan di LAN. | belum diverifikasi |
 
 ## Batasan dokumen ini
 

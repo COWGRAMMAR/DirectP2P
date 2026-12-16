@@ -3,6 +3,7 @@ import socket
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 from src.network.discovery import DiscoveryService
 from src.network.listener import PortUnavailable, TcpListener
@@ -46,6 +47,24 @@ def _resolve_device_name(override):
     )
 
 
+def _normalize_allowed_dirs(allowed_dirs):
+    if allowed_dirs is None:
+        return None
+    return [os.path.realpath(path) for path in allowed_dirs]
+
+
+def _is_within_any(path, roots):
+    target = os.path.normcase(os.path.realpath(path))
+    for root in roots:
+        normalized = os.path.normcase(os.path.realpath(root))
+        try:
+            if os.path.commonpath([target, normalized]) == normalized:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 class Application:
     APPROVAL_TIMEOUT = 15
     POLL_INTERVAL = 1.0
@@ -58,6 +77,7 @@ class Application:
         device_name=None,
         tcp_port=38471,
         discovery=None,
+        allowed_dirs=None,
         now_ns=time.time_ns,
     ):
         self._db_path = db_path
@@ -65,6 +85,7 @@ class Application:
         self._device_name = device_name
         self._tcp_port = tcp_port
         self._injected_discovery = discovery
+        self._allowed_dirs = _normalize_allowed_dirs(allowed_dirs)
         self._now_ns = now_ns
 
         self._lock = threading.Lock()
@@ -82,12 +103,37 @@ class Application:
         self._active_transfer_id = None
         self._outgoing_socket = None
         self._pending = None
+        self._pending_conflict = None
         self._control = None
         self._last_error = None
 
         self._subscribers = []
         self._poller_peers = None
         self._poller_session = None
+
+    def set_receive_dir(self, path):
+        if not path:
+            raise ApplicationError("destination path is required")
+        resolved = Path(path).expanduser()
+        if not resolved.is_absolute():
+            resolved = Path.cwd() / resolved
+        try:
+            resolved.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ApplicationError(f"cannot create destination: {exc}") from exc
+        with self._lock:
+            self._receive_dir = resolved
+        return str(resolved)
+
+    def get_receive_dir(self):
+        with self._lock:
+            configured = self._receive_dir
+        if configured is not None:
+            return str(configured)
+        override = os.environ.get("DIRECTP2P_RECEIVE_DIR")
+        if override:
+            return override
+        return str(Path.home() / "Downloads" / "DirectP2P")
 
     def start(self):
         with self._lock:
@@ -155,6 +201,10 @@ class Application:
             if pending is not None:
                 pending["decision"] = False
                 pending["event"].set()
+            pending_conflict = self._pending_conflict
+            if pending_conflict is not None:
+                pending_conflict["decision"] = "skip"
+                pending_conflict["event"].set()
             conn = self._active_conn
             sock = self._outgoing_socket
             control = self._control
@@ -205,6 +255,7 @@ class Application:
             self._outgoing_socket = None
             self._active_direction = None
             self._pending = None
+            self._pending_conflict = None
             self._control = None
 
     @staticmethod
@@ -289,6 +340,14 @@ class Application:
         if not paths or not all(os.path.isfile(p) for p in paths):
             raise ApplicationError("file paths must be existing files")
 
+        allowed = self._allowed_dirs
+        if allowed is not None:
+            outside = [p for p in paths if not _is_within_any(p, allowed)]
+            if outside:
+                raise ApplicationError(
+                    "path outside allowed directories: " + outside[0]
+                )
+
         if not self._claim("outgoing"):
             raise BusyError("a transfer session is already active")
 
@@ -320,8 +379,23 @@ class Application:
 
         transfer = detail.transfer
         if transfer.direction != "outgoing":
-            # An incoming session resumes when the sender reconnects; the
-            # receiver cannot open that connection itself.
+            with self._lock:
+                direction = self._active_direction
+                active_id = self._active_transfer_id
+                control = self._control
+            if (
+                direction == "incoming"
+                and active_id == transfer_id
+                and control is not None
+                and transfer.session_state == SessionState.Paused
+            ):
+                decision = control.get("decision")
+                if decision is not None:
+                    decision["value"] = "resume"
+                    decision["event"].set()
+                    return True
+            # An incoming session without a live pause resumes when the
+            # sender reconnects; the receiver cannot open that connection.
             return False
         if transfer.session_state not in (
             SessionState.Paused,
@@ -496,6 +570,7 @@ class Application:
         transfer_id = header.get("transfer_id")
         control = {
             "cancel_event": threading.Event(),
+            "pause_event": threading.Event(),
             "decision": {"event": threading.Event(), "value": None},
         }
         with self._lock:
@@ -510,7 +585,7 @@ class Application:
                 device_id=self._device_id,
                 base_dir=self._receive_dir,
                 approve=self._approve,
-                on_name_conflict=lambda file, dest: "rename",
+                on_name_conflict=self._on_conflict,
                 now_ns=self._now_ns,
                 control=control,
                 peer_name=lambda sender_id: next(
@@ -587,6 +662,43 @@ class Application:
             self._pending = None
         return bool(decision)
 
+    def _on_conflict(self, file, destination):
+        pending = {
+            "file_id": file.file_id,
+            "name": file.name,
+            "destination": str(destination),
+            "event": threading.Event(),
+            "decision": None,
+        }
+        with self._lock:
+            self._pending_conflict = pending
+        self._emit(
+            "conflict_received",
+            {
+                "file_id": file.file_id,
+                "name": file.name,
+                "destination": str(destination),
+            },
+        )
+        pending["event"].wait(self.APPROVAL_TIMEOUT)
+        with self._lock:
+            decision = pending["decision"]
+            self._pending_conflict = None
+        if decision in ("overwrite", "rename", "skip"):
+            return decision
+        return "rename"
+
+    def resolve_conflict(self, choice):
+        if choice not in ("overwrite", "rename", "skip"):
+            raise ApplicationError("conflict choice must be overwrite, rename, or skip")
+        with self._lock:
+            pending = self._pending_conflict
+            if pending is None:
+                return False
+            pending["decision"] = choice
+            pending["event"].set()
+            return True
+
     def accept_transfer(self):
         return self._decide(True)
 
@@ -601,6 +713,19 @@ class Application:
             pending["decision"] = decision
             pending["event"].set()
             return True
+
+    def pause_transfer(self):
+        with self._lock:
+            direction = self._active_direction
+            control = self._control
+            started = self._storage is not None
+        if direction != "incoming" or control is None or not started:
+            return False
+        event = control.get("pause_event")
+        if event is None:
+            return False
+        event.set()
+        return True
 
     def cancel_transfer(self):
         with self._lock:
@@ -657,6 +782,7 @@ class Application:
             direction = self._active_direction
             transfer_id = self._active_transfer_id
             pending = self._pending
+            pending_conflict = self._pending_conflict
             last_error = self._last_error
             started = self._storage is not None
 
@@ -666,6 +792,14 @@ class Application:
                 "transfer_id": pending["transfer_id"],
                 "peer_device_id": pending["peer_device_id"],
                 "files": [f["name"] for f in pending["files"]],
+            }
+
+        conflict = None
+        if pending_conflict is not None:
+            conflict = {
+                "file_id": pending_conflict["file_id"],
+                "name": pending_conflict["name"],
+                "destination": pending_conflict["destination"],
             }
 
         session = None
@@ -684,6 +818,7 @@ class Application:
             "direction": direction,
             "transfer_id": transfer_id,
             "pending_offer": pending_offer,
+            "pending_conflict": conflict,
             "session": session,
             "last_error": last_error,
         }

@@ -4,6 +4,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from src.file_integrity import sha256_file
@@ -114,11 +115,12 @@ class Receiver:
         self._storage = storage
         self._device_id = device_id
         if base_dir is None:
-            # shortcut: Linux Documents may differ; DIRECTP2P_RECEIVE_DIR overrides.
-            base_dir = Path(
-                os.environ.get(
-                    "DIRECTP2P_RECEIVE_DIR", Path.home() / "Documents" / "DirectP2P"
-                )
+            # Downloads is the expected save location on both Windows and Linux.
+            configured = os.environ.get("DIRECTP2P_RECEIVE_DIR")
+            base_dir = (
+                Path(configured)
+                if configured
+                else Path.home() / "Downloads" / "DirectP2P"
             )
         self._base_dir = Path(base_dir)
         self._approve = approve or (lambda offer: False)
@@ -204,6 +206,34 @@ class Receiver:
             self._close(conn)
         return error
 
+    def _next_session_dir(self):
+        stamp = datetime.fromtimestamp(self._now_ns() / 1_000_000_000).strftime(
+            "%Y-%m-%d_%H-%M-%S"
+        )
+        base = self._base_dir
+        candidate = base / stamp
+        suffix = 2
+        while candidate.exists():
+            candidate = base / f"{stamp}-{suffix}"
+            suffix += 1
+        return candidate
+
+    def _write_metadata(self, session_dir, offer):
+        received_at = datetime.fromtimestamp(self._now_ns() / 1_000_000_000)
+        lines = [
+            f"transfer_id: {offer.transfer_id}",
+            f"received_at: {received_at.strftime('%Y-%m-%d %H:%M:%S')}",
+            f"sender: {offer.sender_device_id}",
+            f"receiver: {offer.receiver_device_id}",
+            f"files: {len(offer.files)}",
+            "",
+        ]
+        for item in offer.files:
+            lines.append(f"- {item.name} ({item.size} bytes)")
+        path = session_dir / f"{offer.transfer_id}.txt"
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return path
+
     def _serve(self, header, conn):
         local = self._device_id
         if local is None:
@@ -214,7 +244,7 @@ class Receiver:
             self._reject(conn, _transfer_id(header), "INVALID_OFFER")
             return
 
-        session_dir = self._base_dir / offer.transfer_id
+        session_dir = self._next_session_dir()
         if not _is_inside(session_dir, self._base_dir):
             self._reject(conn, offer.transfer_id, "INVALID_OFFER")
             return
@@ -244,6 +274,7 @@ class Receiver:
 
         try:
             session_dir.mkdir(parents=True, exist_ok=True)
+            self._write_metadata(session_dir, offer)
         except OSError:
             self._reject(conn, offer.transfer_id, "RECEIVER_ERROR")
             return
@@ -287,7 +318,8 @@ class Receiver:
                 return
         if transfer.session_dir:
             session_dir = Path(transfer.session_dir)
-        if not _is_inside(session_dir, self._base_dir):
+        # Resume existing sessions even when the default receive root changed.
+        if not session_dir.is_absolute():
             self._reject(conn, offer.transfer_id, "INVALID_OFFER")
             return
         self._resume_session_state(offer.transfer_id)
