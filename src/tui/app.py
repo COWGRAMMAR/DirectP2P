@@ -17,7 +17,8 @@ from textual.widgets import (
 )
 
 HELP = (
-    "commands: help | devices | send <path> [path...] | send --pick | "
+    "commands: help | devices | dest [path|--pick] | "
+    "send <path> [path...] | send --pick | "
     "accept | reject | conflict <overwrite|rename|skip> | cancel | pause | "
     "retry | skip | resume <transfer-id> [file-id] | pending | status | "
     "history [n] | back | quit"
@@ -34,6 +35,15 @@ def _split_command(line):
             for token in parts
         ]
     return shlex.split(line)
+
+
+def _choose_destination(application):
+    from src.picker import pick_directory
+
+    selected = pick_directory()
+    if not selected:
+        return None
+    return application.set_receive_dir(selected)
 
 
 class OfferScreen(ModalScreen[bool]):
@@ -238,7 +248,12 @@ class DeviceListScreen(Screen):
         yield Header()
         yield Vertical(
             Static("Connected devices", id="devices-title"),
+            Static(
+                "destination: {}".format(self.app.application.get_receive_dir()),
+                id="destination",
+            ),
             DataTable(id="peers", cursor_type="row"),
+            Horizontal(Button("Folder", id="btn-dest")),
             Static("select a device and press Enter", id="devices-hint"),
         )
         yield Footer()
@@ -267,6 +282,12 @@ class DeviceListScreen(Screen):
             if devices
             else "waiting for devices on the LAN"
         )
+        try:
+            self.query_one("#destination", Static).update(
+                "destination: {}".format(self.app.application.get_receive_dir())
+            )
+        except Exception:
+            pass
 
     def _selected_device(self):
         table = self.query_one("#peers", DataTable)
@@ -286,6 +307,22 @@ class DeviceListScreen(Screen):
 
     def action_refresh(self):
         self._refresh()
+
+    def on_button_pressed(self, event):
+        if event.button.id == "btn-dest":
+            self._pick_destination()
+
+    def _pick_destination(self):
+        try:
+            resolved = _choose_destination(self.app.application)
+        except Exception as exc:
+            self.app.notify(str(exc), severity="error")
+            return
+        if resolved is None:
+            return
+        self.query_one("#destination", Static).update(
+            "destination: {}".format(resolved)
+        )
 
     def action_quit_app(self):
         self.app.exit()
@@ -320,10 +357,11 @@ class MainScreen(Screen):
                 Button("Send", variant="primary", id="btn-send"),
                 Button("Accept", id="btn-accept"),
                 Button("Pause", id="btn-pause"),
+                Button("Folder", id="btn-folder"),
                 Button("Devices", id="btn-back"),
             ),
             Input(
-                placeholder="type a command, e.g. help | pause | resume <id>",
+                placeholder="type a command, e.g. help | dest --pick | pause",
                 id="command",
             ),
         )
@@ -385,6 +423,8 @@ class MainScreen(Screen):
             self.action_accept()
         elif button_id == "btn-pause":
             self.action_pause()
+        elif button_id == "btn-folder":
+            self._command_dest(["--pick"])
         elif button_id == "btn-back":
             self.action_back()
 
@@ -412,6 +452,8 @@ class MainScreen(Screen):
                 self._command_devices()
             elif command == "send":
                 self._command_send(args)
+            elif command == "dest":
+                self._command_dest(args)
             elif command == "accept":
                 self.write("accepted" if app.accept_transfer() else "no pending offer")
             elif command == "reject":
@@ -509,6 +551,28 @@ class MainScreen(Screen):
         except Exception as exc:
             self.write(str(exc))
 
+    def _command_dest(self, args):
+        app = self.app.application
+        if not args:
+            self.write("destination: {}".format(app.get_receive_dir()))
+            return
+        if args[0] == "--pick":
+            try:
+                resolved = _choose_destination(app)
+            except Exception as exc:
+                self.write("folder picker unavailable: {}".format(exc))
+                return
+            if resolved is None:
+                self.write("no folder selected")
+                return
+            self.write("destination: {}".format(resolved))
+            return
+        if len(args) != 1:
+            self.write("usage: dest [path|--pick]")
+            return
+        resolved = app.set_receive_dir(args[0])
+        self.write("destination: {}".format(resolved))
+
     def _command_pending(self):
         pending = self.app.application.get_transfer_status().get("pending_offer")
         if not pending:
@@ -529,6 +593,9 @@ class MainScreen(Screen):
         self.write("direction: {}".format(status.get("direction") or "-"))
         self.write("transfer: {}".format(status.get("transfer_id") or "-"))
         self.write("state: {}".format(session.get("session_state") or "-"))
+        self.write(
+            "destination: {}".format(self.app.application.get_receive_dir())
+        )
         conflict = status.get("pending_conflict")
         if conflict:
             self.write(

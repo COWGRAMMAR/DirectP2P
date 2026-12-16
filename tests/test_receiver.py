@@ -1,8 +1,10 @@
 import hashlib
+import os
 import socket
 import tempfile
 import threading
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -278,6 +280,16 @@ class ReceiverTestBase(unittest.TestCase):
         kwargs.setdefault("base_dir", self.base_dir)
         return Receiver(self.storage, **kwargs)
 
+    def session_dir(self, transfer_id=TRANSFER_ID):
+        return Path(
+            self.storage.get_transfer_session(transfer_id).transfer.session_dir
+        )
+
+    def received_entries(self):
+        if not self.base_dir.exists():
+            return []
+        return list(self.base_dir.iterdir())
+
     def control(self, *decisions, cancelled=False, paused=False):
         cancel = threading.Event()
         if cancelled:
@@ -380,6 +392,24 @@ class ReceiverTestBase(unittest.TestCase):
         self.assertTrue(conn.closed)
 
 
+class SessionDirTests(ReceiverTestBase):
+    def test_default_base_dir_is_downloads(self):
+        with mock.patch.dict(os.environ, {"DIRECTP2P_RECEIVE_DIR": ""}):
+            receiver = Receiver(self.storage, device_id=SELF_ID)
+        self.assertEqual(
+            receiver._base_dir, Path.home() / "Downloads" / "DirectP2P"
+        )
+
+    def test_session_dir_collision_gets_suffix(self):
+        ns = 1_700_000_000_000_000_000
+        stamp = datetime.fromtimestamp(ns / 1_000_000_000).strftime(
+            "%Y-%m-%d_%H-%M-%S"
+        )
+        (self.base_dir / stamp).mkdir(parents=True)
+        receiver = self.receiver(now_ns=lambda: ns)
+        self.assertEqual(receiver._next_session_dir().name, stamp + "-2")
+
+
 class OfferTests(ReceiverTestBase):
     def test_valid_offer_accepts_and_persists(self):
         captured = {}
@@ -403,7 +433,11 @@ class OfferTests(ReceiverTestBase):
         self.assertEqual(detail.transfer.peer_device_id, PEER_ID)
         self.assertEqual(detail.transfer.peer_device_name, PEER_ID)
         self.assertEqual(detail.transfer.direction, "incoming")
-        self.assertEqual(detail.transfer.session_dir, str(self.base_dir / TRANSFER_ID))
+        session_dir = Path(detail.transfer.session_dir)
+        self.assertEqual(session_dir.parent, self.base_dir)
+        metadata = session_dir / (TRANSFER_ID + ".txt")
+        self.assertTrue(metadata.exists())
+        self.assertIn(TRANSFER_ID, metadata.read_text(encoding="utf-8"))
 
         record = self.storage.get_transfer_file(FILE_ID)
         self.assertEqual(record.original_name, "a.txt")
@@ -411,7 +445,7 @@ class OfferTests(ReceiverTestBase):
         self.assertEqual(record.file_index, 0)
         self.assertEqual(
             record.part_path,
-            str(self.base_dir / TRANSFER_ID / (FILE_ID + ".part")),
+            str(self.session_dir() / (FILE_ID + ".part")),
         )
         self.assertEqual(captured["session"], SessionState.Transferring)
         self.assertEqual(captured["file"], FileState.Transferring)
@@ -457,7 +491,7 @@ class OfferTests(ReceiverTestBase):
         receiver.on_offer(offer_header(receiver=OTHER_ID), conn)
         self.assert_rejected(conn, "INVALID_OFFER")
         self.assert_no_session()
-        self.assertFalse((self.base_dir / TRANSFER_ID).exists())
+        self.assertEqual(self.received_entries(), [])
 
     def test_sender_equals_local_rejected(self):
         receiver = self.receiver(approve=lambda offer: True)
@@ -518,7 +552,7 @@ class OfferTests(ReceiverTestBase):
         detail = self.storage.get_transfer_session(TRANSFER_ID)
         self.assertEqual(detail.transfer.session_state, SessionState.Rejected)
         self.assertTrue(all(f.file_state == FileState.Pending for f in detail.files))
-        self.assertFalse((self.base_dir / TRANSFER_ID).exists())
+        self.assertEqual(self.received_entries(), [])
 
     def test_busy_rejects_second_offer(self):
         receiver = self.receiver(approve=lambda offer: True)
@@ -640,9 +674,9 @@ class ChunkTests(ReceiverTestBase):
         self.assertEqual(messages[1][0]["offset"], 0)
         self.assertEqual(messages[2][0]["offset"], CHUNK_SIZE)
 
-        destination = self.base_dir / TRANSFER_ID / "a.txt"
+        destination = self.session_dir() / "a.txt"
         self.assertEqual(destination.read_bytes(), data)
-        self.assertFalse((self.base_dir / TRANSFER_ID / (FILE_ID + ".part")).exists())
+        self.assertFalse((self.session_dir() / (FILE_ID + ".part")).exists())
         record = self.storage.get_transfer_file(FILE_ID)
         self.assertEqual(record.file_state, FileState.Completed)
         self.assertEqual(record.sha256_verified, sha(data))
@@ -665,7 +699,7 @@ class ChunkTests(ReceiverTestBase):
             ["ACCEPT", "ACK", "ACK", "COMPLETE_ACK"],
         )
         self.assertEqual(messages[2][0]["offset"], len(DATA))
-        self.assertTrue((self.base_dir / TRANSFER_ID / "a.txt").exists())
+        self.assertTrue((self.session_dir() / "a.txt").exists())
 
     def test_empty_payload_mid_file_rejected(self):
         receiver = self.receiver(approve=lambda offer: True)
@@ -754,7 +788,7 @@ class ChunkTests(ReceiverTestBase):
             ["ACCEPT", "ACK", "ACK", "ACK", "COMPLETE_ACK"],
         )
         self.assertEqual(captured["writer"].calls, [0, len(part1)])
-        self.assertEqual((self.base_dir / TRANSFER_ID / "a.txt").read_bytes(), DATA)
+        self.assertEqual((self.session_dir() / "a.txt").read_bytes(), DATA)
 
     def test_write_failure_marks_failed_without_ack(self):
         receiver = self.receiver(
@@ -830,7 +864,7 @@ class ChunkTests(ReceiverTestBase):
             self.storage.get_transfer_session(TRANSFER_ID).transfer.session_state,
             SessionState.Interrupted,
         )
-        part = self.base_dir / TRANSFER_ID / (FILE_ID + ".part")
+        part = self.session_dir() / (FILE_ID + ".part")
         self.assertEqual(part.read_bytes(), DATA[:5])
         self.assertEqual(record.offset_bytes, 5)
 
@@ -845,7 +879,7 @@ class CompleteTests(ReceiverTestBase):
             self.storage.get_transfer_file(FILE_ID).file_state,
             FileState.Interrupted,
         )
-        self.assertFalse((self.base_dir / TRANSFER_ID / "a.txt").exists())
+        self.assertFalse((self.session_dir() / "a.txt").exists())
 
     def test_sha_mismatch_fails_file(self):
         files = [offer_file(digest="0" * 64)]
@@ -866,11 +900,11 @@ class CompleteTests(ReceiverTestBase):
             self.storage.get_transfer_session(TRANSFER_ID).transfer.session_state,
             SessionState.Failed,
         )
-        self.assertFalse((self.base_dir / TRANSFER_ID / "a.txt").exists())
-        self.assertTrue((self.base_dir / TRANSFER_ID / (FILE_ID + ".part")).exists())
+        self.assertFalse((self.session_dir() / "a.txt").exists())
+        self.assertTrue((self.session_dir() / (FILE_ID + ".part")).exists())
 
     def test_finalize_oserror_keeps_old_file(self):
-        session_dir = self.base_dir / TRANSFER_ID
+        session_dir = self.base_dir / "forced-session"
         session_dir.mkdir(parents=True)
         destination = session_dir / "a.txt"
         destination.write_bytes(b"old")
@@ -880,6 +914,11 @@ class CompleteTests(ReceiverTestBase):
             control=self.control("retry"),
             on_name_conflict=lambda file, dest: "overwrite",
         )
+        patcher = mock.patch.object(
+            receiver, "_next_session_dir", return_value=session_dir
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         conn = connection(chunk_frame(0, DATA), complete_frame())
         with mock.patch(
             "src.transfer.receiver.os.replace", side_effect=OSError("boom")
@@ -902,15 +941,24 @@ class CompleteTests(ReceiverTestBase):
 
 class ConflictTests(ReceiverTestBase):
     def _seed_destination(self):
-        session_dir = self.base_dir / TRANSFER_ID
-        session_dir.mkdir(parents=True)
-        destination = session_dir / "a.txt"
+        self.forced_dir = self.base_dir / "conflict-session"
+        self.forced_dir.mkdir(parents=True)
+        destination = self.forced_dir / "a.txt"
         destination.write_bytes(b"old")
-        return session_dir, destination
+        return self.forced_dir, destination
+
+    def _receiver(self, **kwargs):
+        receiver = self.receiver(**kwargs)
+        patcher = mock.patch.object(
+            receiver, "_next_session_dir", return_value=self.forced_dir
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return receiver
 
     def test_overwrite_keeps_old_until_verified(self):
         session_dir, destination = self._seed_destination()
-        receiver = self.receiver(
+        receiver = self._receiver(
             approve=lambda offer: True,
             on_name_conflict=lambda file, dest: "overwrite",
         )
@@ -924,7 +972,7 @@ class ConflictTests(ReceiverTestBase):
 
     def test_overwrite_replaces_on_success(self):
         session_dir, destination = self._seed_destination()
-        receiver = self.receiver(
+        receiver = self._receiver(
             approve=lambda offer: True,
             on_name_conflict=lambda file, dest: "overwrite",
         )
@@ -936,7 +984,7 @@ class ConflictTests(ReceiverTestBase):
 
     def test_rename_creates_unique_name(self):
         session_dir, destination = self._seed_destination()
-        receiver = self.receiver(approve=lambda offer: True)
+        receiver = self._receiver(approve=lambda offer: True)
         conn = connection(chunk_frame(0, DATA), complete_frame())
         receiver.on_offer(offer_header(), conn)
 
@@ -949,7 +997,7 @@ class ConflictTests(ReceiverTestBase):
 
     def test_skip_rejects_whole_offer(self):
         self._seed_destination()
-        receiver = self.receiver(
+        receiver = self._receiver(
             approve=lambda offer: True,
             on_name_conflict=lambda file, dest: "skip",
         )
@@ -971,7 +1019,7 @@ class LifecycleTests(ReceiverTestBase):
         self.assertEqual(record.file_state, FileState.Cancelled)
         self.assertEqual(record.offset_bytes, 0)
         self.assertIsNone(record.part_path)
-        self.assertFalse((self.base_dir / TRANSFER_ID / (FILE_ID + ".part")).exists())
+        self.assertFalse((self.session_dir() / (FILE_ID + ".part")).exists())
         self.assertEqual(
             self.storage.get_transfer_session(TRANSFER_ID).transfer.session_state,
             SessionState.Cancelled,
@@ -1004,7 +1052,7 @@ class LifecycleTests(ReceiverTestBase):
         self.assertEqual(
             self.storage.get_transfer_file(FILE_ID).file_state, FileState.Completed
         )
-        self.assertTrue((self.base_dir / TRANSFER_ID / "a.txt").exists())
+        self.assertTrue((self.session_dir() / "a.txt").exists())
         self.assertEqual(
             self.storage.get_transfer_file(FILE_ID2).file_state, FileState.Cancelled
         )
@@ -1102,7 +1150,7 @@ class LifecycleTests(ReceiverTestBase):
         self.assertEqual(
             self.storage.get_transfer_file(FILE_ID).file_state, FileState.Completed
         )
-        self.assertTrue((self.base_dir / TRANSFER_ID / "a.txt").exists())
+        self.assertTrue((self.session_dir() / "a.txt").exists())
         resumes = [m[0] for m in read_all(conn) if m[0]["type"] == "RESUME"]
         self.assertEqual(len(resumes), 1)
         self.assertEqual(resumes[0]["receiver_offset"], 0)
@@ -1255,7 +1303,7 @@ class ResumeReconnectTests(ReceiverTestBase):
         self.assertEqual(
             self.storage.get_transfer_file(FILE_ID).file_state, FileState.Completed
         )
-        self.assertEqual((self.base_dir / TRANSFER_ID / "a.txt").read_bytes(), DATA)
+        self.assertEqual((self.session_dir() / "a.txt").read_bytes(), DATA)
 
     def test_resume_skips_completed_file(self):
         self.seed_incoming(file_state=FileState.Completed)
@@ -1283,7 +1331,7 @@ class ResumeReconnectTests(ReceiverTestBase):
         self.assertEqual(
             self.storage.get_transfer_file(FILE_ID).file_state, FileState.Completed
         )
-        self.assertEqual((self.base_dir / TRANSFER_ID / "a.txt").read_bytes(), DATA)
+        self.assertEqual((self.session_dir() / "a.txt").read_bytes(), DATA)
         self.assertFalse(part_path.exists())
 
     def test_resume_rejects_part_smaller_than_checkpoint(self):
@@ -1346,7 +1394,7 @@ class IntegrationTests(ReceiverTestBase):
         self.assertEqual(observed["ack1"], 5)
         self.assertEqual(observed["complete"], "COMPLETE_ACK")
         self.assertFalse(receiver.is_busy())
-        self.assertEqual((self.base_dir / TRANSFER_ID / "a.txt").read_bytes(), data)
+        self.assertEqual((self.session_dir() / "a.txt").read_bytes(), data)
 
 
 if __name__ == "__main__":

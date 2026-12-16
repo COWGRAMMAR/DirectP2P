@@ -92,7 +92,7 @@ Satu baris merepresentasikan satu sesi transfer.
 | `created_at_ns` | `INTEGER` | NOT NULL | Waktu sesi dicatat lokal. |
 | `updated_at_ns` | `INTEGER` | NOT NULL | Waktu pembaruan metadata sesi terakhir. |
 | `completed_at_ns` | `INTEGER` | NULL | Waktu sesi mencapai state terminal/selesai diproses; NULL jika belum. |
-| `session_dir` | `TEXT` | NULL | Direktori sesi penerima di bawah Documents/DirectP2P untuk `incoming`; NULL untuk `outgoing` atau jika belum dibuat. |
+| `session_dir` | `TEXT` | NULL | Direktori sesi penerima di bawah Downloads/DirectP2P/<tanggal_jam> untuk `incoming`; NULL untuk `outgoing` atau jika belum dibuat. |
 | `last_error_code` | `TEXT` | NULL | Kode error ringkas terakhir, opsional untuk diagnosis/history. |
 | `last_error_message` | `TEXT` | NULL | Pesan error ringkas terakhir, tidak untuk data sensitif. |
 
@@ -464,7 +464,7 @@ Saat user menolak `OFFER`, Engine mencatat sesi dan filenya sebagai `Pending` le
 |---|---|---|---|
 | D1 | Penyimpanan `device_id` persisten | A: tabel `app_metadata` di SQLite; B: file config terpisah; C: tabel khusus `device_identity` | A, karena sederhana dan dekat dengan metadata aplikasi; perlu persetujuan karena menambah tabel selain dua tabel utama. |
 | D2 | Penamaan direction | `outgoing/incoming` atau `sender/receiver` | `outgoing/incoming` dari sudut pandang perangkat lokal, selaras dengan "arah transfer" di riwayat. |
-| D3 | Representasi path | Path absolut atau relatif terhadap root aplikasi/Documents | Absolut untuk implementasi awal; perlu aturan migrasi/portabilitas jika folder user berubah. |
+| D3 | Representasi path | Path absolut atau relatif terhadap folder tujuan yang dipilih user | Absolut untuk implementasi awal; perlu aturan migrasi/portabilitas jika folder user berubah. |
 | D4 | Cleanup metadata Completed/Cancelled | Hapus seluruh sesi atau simpan ringkasan file Completed | Simpan ringkasan minimal yang dibutuhkan riwayat; jangan hapus file final. |
 | D5 | API gabungan state+checkpoint | Satu API besar atau beberapa API kecil transaksional | API kecil dengan aturan transaksi jelas; tambah helper transaksional hanya jika terbukti mengurangi inkonsistensi. |
 | D6 | Kebijakan `Failed` non-resumable | Kapan metadata Failed boleh dihapus manual | Boleh hapus hanya jika user secara eksplisit membuang sesi dan tidak ada `.part`/resume yang diharapkan. |

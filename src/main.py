@@ -6,6 +6,14 @@ from src.app import Application
 from src.cli import run_cli
 from src.network.listener import PortUnavailable, TCP_PORT
 
+USAGE = (
+    "usage: python -m src.main [--tui]\n"
+    "\n"
+    "Without --tui the interactive CLI starts. Use --tui for the terminal UI.\n"
+    "Received files go to ~/Downloads/DirectP2P by default. Change it with\n"
+    "the 'dest' command or the DIRECTP2P_RECEIVE_DIR environment variable."
+)
+
 
 def default_db_path():
     override = os.environ.get("DIRECTP2P_DB")
@@ -33,6 +41,9 @@ def create_application(db_path=None, *, receive_dir=None, tcp_port=TCP_PORT, dis
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if "--help" in argv or "-h" in argv:
+        print(USAGE)
+        return 0
     app = create_application()
     try:
         app.start()

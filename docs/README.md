@@ -1,5 +1,7 @@
 ## 📚 Dokumentasi
 
+Mode menjalankan aplikasi: `python -m src.main` untuk CLI interaktif (default), dan `python -m src.main --tui` untuk antarmuka terminal penuh. File masuk disimpan ke `~/Downloads/DirectP2P/<tanggal_jam>/` dan folder tujuan bisa diganti dengan perintah `dest`.
+
 | Dokumen | Tujuan |
 | ---------- | --------- |
 | [build.md](build.md) | Penyiapan lingkungan (conda dan venv) |

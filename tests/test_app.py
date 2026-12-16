@@ -1,4 +1,5 @@
 import hashlib
+import os
 import socket
 import tempfile
 import threading
@@ -115,6 +116,34 @@ class ApplicationTestCase(unittest.TestCase):
             return storage.get_device_id()
         finally:
             storage.close()
+
+    def _session_dir(self, transfer_id):
+        storage = open_storage(self.db_path)
+        try:
+            return Path(storage.get_transfer_session(transfer_id).transfer.session_dir)
+        finally:
+            storage.close()
+
+    def _received_entries(self):
+        if not self.receive_dir.exists():
+            return []
+        return list(self.receive_dir.iterdir())
+
+    def test_set_receive_dir_creates_and_returns_absolute(self):
+        target = Path(self._tmp.name) / "chosen"
+        resolved = self.app.set_receive_dir(str(target))
+        self.assertEqual(Path(resolved), target)
+        self.assertTrue(target.is_dir())
+        self.assertEqual(self.app.get_receive_dir(), str(target))
+
+    def test_set_receive_dir_rejects_empty(self):
+        with self.assertRaises(ApplicationError):
+            self.app.set_receive_dir("")
+
+    def test_get_receive_dir_uses_env_override(self):
+        app = Application(self.db_path)
+        with mock.patch.dict(os.environ, {"DIRECTP2P_RECEIVE_DIR": "D:/chosen"}):
+            self.assertEqual(app.get_receive_dir(), "D:/chosen")
 
     def _events(self):
         events = []
@@ -495,7 +524,7 @@ class ApplicationTestCase(unittest.TestCase):
         self.assertTrue(
             wait_until(lambda: any(e.kind == "transfer_finished" for e in events))
         )
-        destination = self.receive_dir / transfer_id / "hello.txt"
+        destination = self._session_dir(transfer_id) / "hello.txt"
         self.assertEqual(destination.read_bytes(), data)
 
         storage = open_storage(self.db_path)
@@ -527,7 +556,7 @@ class ApplicationTestCase(unittest.TestCase):
         response = results.get("response", {})
         self.assertEqual(response.get("type"), "REJECT")
         self.assertEqual(response.get("reason"), "REJECTED")
-        self.assertFalse((self.receive_dir / transfer_id).exists())
+        self.assertEqual(self._received_entries(), [])
         self.assertTrue(wait_until(lambda: not self.app.is_busy()))
 
     def test_incoming_rejected_recorded(self):
@@ -552,7 +581,7 @@ class ApplicationTestCase(unittest.TestCase):
         self.assertTrue(self.app.reject_transfer())
         client.join(5)
         self.assertEqual(results.get("response", {}).get("reason"), "REJECTED")
-        self.assertFalse((self.receive_dir / transfer_id).exists())
+        self.assertEqual(self._received_entries(), [])
 
         storage = open_storage(self.db_path)
         try:
@@ -700,7 +729,7 @@ class ApplicationTestCase(unittest.TestCase):
         client.join(10)
         self.assertNotIn("error", results)
         self.assertEqual(results.get("resume", {}).get("type"), "RESUME")
-        destination = self.receive_dir / transfer_id / "p.txt"
+        destination = self._session_dir(transfer_id) / "p.txt"
         self.assertTrue(
             wait_until(
                 lambda: destination.exists() and destination.read_bytes() == data
@@ -759,7 +788,7 @@ class ApplicationTestCase(unittest.TestCase):
         self.assertTrue(self.app.accept_transfer())
         good.join(5)
         self.assertEqual(good_results.get("accept", {}).get("type"), "ACCEPT")
-        destination = self.receive_dir / good_id / "good.txt"
+        destination = self._session_dir(good_id) / "good.txt"
         self.assertTrue(
             wait_until(
                 lambda: destination.exists() and destination.read_bytes() == data
