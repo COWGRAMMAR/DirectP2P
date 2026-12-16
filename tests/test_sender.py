@@ -820,15 +820,20 @@ class LifecycleTests(SenderTestBase):
             try:
                 deadline = time.time() + 5
                 record = None
+                session = None
                 while time.time() < deadline:
                     record = probe.get_transfer_file(header["file_id"])
-                    if record.file_state == FileState.Failed:
+                    session = probe.get_transfer_session(
+                        header["transfer_id"]
+                    ).transfer
+                    if (
+                        record.file_state == FileState.Failed
+                        and session.session_state == SessionState.Failed
+                    ):
                         break
                     time.sleep(0.01)
                 observed["file_state"] = record.file_state
-                observed["session_state"] = probe.get_transfer_session(
-                    header["transfer_id"]
-                ).transfer.session_state
+                observed["session_state"] = session.session_state
             finally:
                 probe.close()
             send_skip(conn, header["transfer_id"], header["file_id"])

@@ -54,10 +54,11 @@ def _normalize_allowed_dirs(allowed_dirs):
 
 
 def _is_within_any(path, roots):
-    target = os.path.realpath(path)
+    target = os.path.normcase(os.path.realpath(path))
     for root in roots:
+        normalized = os.path.normcase(os.path.realpath(root))
         try:
-            if os.path.commonpath([target, root]) == root:
+            if os.path.commonpath([target, normalized]) == normalized:
                 return True
         except ValueError:
             continue
