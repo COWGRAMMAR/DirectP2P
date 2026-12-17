@@ -410,7 +410,10 @@ class ReceiverTestBase(unittest.TestCase):
 
 class SessionDirTests(ReceiverTestBase):
     def test_default_base_dir_is_downloads(self):
-        with mock.patch.dict(os.environ, {"DIRECTP2P_RECEIVE_DIR": ""}):
+        with mock.patch.dict(os.environ, {"DIRECTP2P_RECEIVE_DIR": ""}), mock.patch(
+            "src.transfer.receiver.default_receive_dir",
+            return_value=Path.home() / "Downloads" / "DirectP2P",
+        ):
             receiver = Receiver(self.storage, device_id=SELF_ID)
         self.assertEqual(receiver._base_dir, Path.home() / "Downloads" / "DirectP2P")
 

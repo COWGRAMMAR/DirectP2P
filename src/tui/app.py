@@ -115,7 +115,7 @@ class OfferScreen(ModalScreen[bool]):
                 Static("\n".join(lines), id="offer-summary"),
                 id="offer-scroll",
             ),
-            classes="offer-dialog",
+            classes="dialog offer-dialog",
         )
 
     def on_button_pressed(self, event):
@@ -136,18 +136,28 @@ class ConflictScreen(ModalScreen[str]):
 
     def __init__(self, name, destination):
         super().__init__()
-        self.name = name
+        self.file_name = name
         self.destination = destination
 
     def compose(self) -> ComposeResult:
         yield Vertical(
             Label("Name conflict"),
-            Static("{} already exists at\n{}".format(self.name, self.destination)),
+            VerticalScroll(
+                Static(
+                    "{} already exists at\n{}".format(
+                        self.file_name, self.destination
+                    ),
+                    id="conflict-message",
+                ),
+                id="conflict-scroll",
+            ),
             Horizontal(
                 Button("Overwrite", variant="error", id="overwrite"),
                 Button("Rename", variant="primary", id="rename"),
                 Button("Skip", id="skip"),
+                classes="dialog-actions",
             ),
+            classes="dialog",
         )
 
     def on_button_pressed(self, event):
@@ -176,9 +186,14 @@ class SendScreen(ModalScreen[list]):
                 Button("Pick folder", id="pick-folder"),
                 Button("Send", variant="primary", id="send"),
                 Button("Cancel", id="cancel"),
+                classes="dialog-actions",
             ),
-            Static("", id="preview"),
-            Static("", id="error"),
+            VerticalScroll(
+                Static("", id="preview"),
+                Static("", id="error"),
+                id="preview-scroll",
+            ),
+            classes="dialog",
         )
 
     def _paths(self):
@@ -339,6 +354,7 @@ class HistoryScreen(ModalScreen[None]):
             Label("Transfer history", id="history-title"),
             DataTable(id="history", cursor_type="row"),
             Button("Close", id="close"),
+            classes="dialog",
         )
 
     def on_mount(self):
@@ -412,8 +428,12 @@ class HistoryDetailScreen(ModalScreen[None]):
         ]
         yield Vertical(
             Label("Transfer detail"),
-            Static(Text("\n".join(lines))),
+            VerticalScroll(
+                Static(Text("\n".join(lines)), id="detail-text"),
+                id="detail-scroll",
+            ),
             Button("Close", id="close"),
+            classes="dialog",
         )
 
     def on_button_pressed(self, event):
@@ -437,8 +457,10 @@ class InterruptedScreen(ModalScreen[None]):
             Horizontal(
                 Button("Resume selected", variant="primary", id="resume"),
                 Button("Close", id="close"),
+                classes="dialog-actions",
             ),
             Static("", id="note"),
+            classes="dialog",
         )
 
     def on_mount(self):
@@ -508,6 +530,7 @@ class DeviceListScreen(Screen):
                 Button("Change Folder", id="btn-dest"),
                 id="destination-container",
             ),
+            id="device-body",
         )
 
         yield Footer()
@@ -627,11 +650,13 @@ class MainScreen(Screen):
                 Button("Pause", id="btn-pause"),
                 Button("Folder", id="btn-folder"),
                 Button("Devices", id="btn-back"),
+                id="main-actions",
             ),
             Input(
                 placeholder="type a command, e.g. help | dest --pick | pause",
                 id="command",
             ),
+            id="main-body",
         )
         yield Footer()
 
@@ -970,75 +995,166 @@ class DirectP2PApp(App):
         background: $background;
     }
 
+    ModalScreen {
+        align: center middle;
+        padding: 1;
+    }
+
     .section-title {
         color: $primary;
         text-style: bold;
-        padding: 1 0 0 1;
+        padding: 1 0 0 0;
+        height: auto;
+        width: 100%;
+    }
+
+    #device-body {
+        width: 100%;
+        height: 1fr;
     }
 
     #peers {
-        height: 6;
-        min-height: 6;
-        margin: 0 1;
+        height: auto;
+        min-height: 4;
+        max-height: 10;
+        margin: 0;
+        width: 100%;
     }
 
     #devices-hint {
         color: $text-muted;
-        padding: 0 1;
-        height: 2;
+        padding: 0;
+        height: auto;
+        min-height: 1;
+        width: 100%;
     }
 
     #transfer-container {
-        height: 7;
+        height: auto;
+        min-height: 4;
+        max-height: 7;
         border: round $surface-lighten-3;
-        margin: 0 1;
+        margin: 0;
         padding: 1;
+        width: 100%;
     }
 
     #transfer-activity {
         width: 100%;
-        height: 100%;
+        height: auto;
         content-align: left middle;
     }
 
     #destination-container {
-        height: 5;
+        height: auto;
+        min-height: 3;
         width: 100%;
-        margin: 0 1;
+        margin: 0;
     }
 
     #destination {
         height: 3;
         width: 1fr;
+        min-width: 0;
         border: round $surface-lighten-3;
         padding: 0 1;
         color: $text;
     }
 
     #btn-dest {
-        width: 18;
+        width: auto;
+        min-width: 14;
         height: 3;
         margin-left: 1;
     }
 
-    .offer-dialog {
-        width: 80%;
-        height: 80%;
-        border: round $surface-lighten-3;
-        padding: 1;
+    #main-body {
+        width: 100%;
+        height: 1fr;
+        padding: 0 1;
     }
 
-    .offer-actions {
+    #peer, #status, #transfer {
+        width: 100%;
         height: auto;
+    }
+
+    #log {
+        width: 100%;
+        height: 1fr;
+        min-height: 3;
+        border: round $surface-lighten-3;
+    }
+
+    #main-actions {
+        width: 100%;
+        height: auto;
+        overflow-x: auto;
+    }
+
+    #main-actions Button {
+        width: 1fr;
+        min-width: 6;
+        margin-right: 1;
+    }
+
+    #command {
+        width: 100%;
+        height: 3;
+    }
+
+    .dialog, .offer-dialog {
+        width: 96%;
+        max-width: 100%;
+        height: 94%;
+        max-height: 100%;
+        border: round $surface-lighten-3;
+        padding: 0 1;
+        overflow: hidden;
+    }
+
+    .dialog Label, .dialog Static, .dialog Input, .offer-dialog Label {
+        width: 100%;
+    }
+
+    .dialog-actions, .offer-actions {
+        width: 100%;
+        height: auto;
+        overflow-x: auto;
         margin-bottom: 1;
     }
 
-    .offer-actions Button {
-        margin-right: 2;
+    .dialog-actions Button, .offer-actions Button {
+        width: 1fr;
+        min-width: 6;
+        margin-right: 1;
     }
 
-    #offer-scroll {
+    #offer-scroll, #preview-scroll, #detail-scroll, #conflict-scroll {
+        width: 100%;
         height: 1fr;
+        min-height: 1;
+    }
+
+    #offer-summary, #preview, #error, #detail-text, #conflict-message, #note {
+        width: 100%;
+        height: auto;
+    }
+
+    #paths {
+        width: 100%;
+        height: 3;
+    }
+
+    #history, #sessions {
+        width: 100%;
+        height: 1fr;
+        min-height: 3;
+    }
+
+    #history-title {
+        width: 100%;
+        height: auto;
     }
     """
 
