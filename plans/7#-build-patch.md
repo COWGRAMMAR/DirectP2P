@@ -10,15 +10,15 @@ No project files may be modified until clearance is given. Plan file ini saja ya
 ### Environment
 - Branch kerja `nisko/build-patch` di `3ee5b84` setelah merge `origin/main`. Clean tree.
 - Local Windows: Python 3.14.7 di base Miniforge, conda env `directp2p` dengan Python 3.15.2, uv 0.13.1.
-- Fedora (`abdul@fedora-server`): conda env `directp2p` dengan Python 3.15.2, uv 0.13.15.
-- WSL Debian: Python 3.13.5 sistem, tanpa `psutil`/`textual`, belum pernah di-setup.
+- Remote Linux test machine (Fedora): conda env `directp2p` dengan Python 3.15.2, uv 0.13.15. Mesin ini memakai branch PR yang sudah di-push ke origin, bukan working tree lokal.
+- WSL Debian tidak dipakai untuk pengujian dalam patch ini.
 
 ### Script saat ini
 - `setup.ps1`: dua cabang (conda / venv). `conda env create` gagal jika env sudah ada. Tidak ada pesan akhir, tidak idempoten.
 - `setup.sh`: sama seperti `setup.ps1`, tapi POSIX sh. Perlu `chmod +x` (huruf kecil) sebelum dijalankan. `. setup.sh` gagal di fish.
 - `launch.ps1` / `launch.sh`: hanya baca `.env-active` dan jalankan `python -m src.main`. Tidak ada `--help`, tidak ada `--tui`, tidak ada auto-setup. Jika `.env-active` tidak ada, error "Run setup first".
-- `launch.bat` / `setup.bat`: pembungkus cmd untuk melihat kondisi yang sama di Windows.
-- `src/main.py:43-46`: TUI hanya jalan jika `--tui` ada di argv.
+- `launch.bat` / `setup.bat`: pembungkus cmd tipis yang memanggil `powershell -ExecutionPolicy Bypass -File launch.ps1 %*` dan `setup.ps1 %*`. Satu sumber logika untuk Windows, sesuai refinement 2.
+- `src/main.py:43-46`: TUI hanya jalan jika `--tui` ada di argv. Default CLI. Akan diubah ke TUI default dengan `--cli` (item 5).
 
 ### Distribution
 - `build.bat` menghasilkan `dist/DirectP2P.exe` dengan PyInstaller `--onefile`. File lokal berukuran 10.671.579 byte (~10,2 MB), dibangun 30 Nov 2026.
@@ -38,7 +38,7 @@ Perilaku akhir:
 
 - Deteksi conda. Jika ada, pakai jalur conda. Jika tidak ada, jangan paksa conda, pakai jalur venv.
 - Jalur conda:
-  1. Buat environment `directp2p` dari `environment.yml`. Jika sudah ada, `conda env update -f environment.yml --prune` agar idempoten.
+  1. Cek `conda env list` untuk `directp2p`. Buat dari `environment.yml` hanya jika belum ada. Jangan pakai `--prune`: paket dari `requirements.txt` dan uv dipasang lewat pip, tidak tercantum di `environment.yml`, jadi `--prune` akan membuangnya tiap kali setup.
   2. Pasang uv ke dalam env itu: `conda run -n directp2p python -m pip install uv`.
   3. Pasang dependency dengan uv: `conda run -n directp2p uv pip install -r requirements.txt`.
   4. Tulis `.env-active` = `conda`.
@@ -60,13 +60,15 @@ Perilaku akhir:
 
 - `./launch.sh --help` (dan `.\launch.ps1 --help`, `launch.bat --help`) mencetak daftar flag dan contoh, lalu exit 0. Tidak menjalankan setup, tidak menjalankan aplikasi.
 - Flag yang didukung, urutan bebas:
-  - `--tui`: teruskan ke `python -m src.main --tui`. Default tetap CLI.
-  - `--no-build`: lewati pemanggilan setup, langsung luncurkan aplikasi. Berguna jika environment sudah siap.
+  - `--cli`: teruskan ke `python -m src.main --cli`. Tanpa flag ini, TUI yang jalan (lihat item 5).
+  - `--tui`: diterima sebagai alias no-op untuk jalur default, agar perintah lama tidak rusak. Tidak ditampilkan di help.
+  - `--no-setup`: lewati pemanggilan setup, langsung luncurkan aplikasi. Berguna jika environment sudah siap.
   - Flag tidak dikenal: cetak help ke stderr, exit 1.
 - Default (tanpa flag): panggil setup yang sesuai dulu (`setup.sh`, `setup.ps1`, atau `setup.bat`), lalu luncurkan aplikasi. Karena setup idempoten, ini aman tiap kali launch.
 - Setelah setup selesai, launcher membaca `.env-active` dan memilih interpreter:
   - `conda`: `conda run -n directp2p python -m src.main [flag]`.
   - `venv`: `.venv/Scripts/python.exe -m src.main [flag]` atau `.venv/bin/python -m src.main [flag]`.
+- Validasi environment: setelah setup, launcher cek bahwa env yang tercatat di `.env-active` benar-benar ada (conda env `directp2p` terdaftar, atau `.venv/bin/python` / `.venv\Scripts\python.exe` ada). Jika tidak ada, jalankan setup otomatis (kecuali `--no-setup`) atau error jelas. Jangan hanya percaya pada marker.
 - Jika `.env-active` tidak ada setelah setup, error jelas, bukan "Run setup first" diam-diam.
 - Tidak meng-commit perubahan mode eksekusi `.sh`.
 
@@ -78,7 +80,7 @@ Perilaku akhir:
   - `docs/README.md:7`: baris tabel `build.md` → `run.md` dan deskripsi diperbarui.
 - Isi `docs/run.md` harus mencakup:
   - Dua jalur setup (conda dan venv) sesuai requirement 1.
-  - Tabel launcher dengan flag `--help`, `--tui`, `--no-build`, dan contoh penggunaan.
+  - Tabel launcher dengan flag `--help`, `--cli`, `--no-setup`, dan contoh penggunaan. Jelaskan bahwa TUI adalah default dan `--tui` masih diterima sebagai alias.
   - Pesan `Env is ready` yang akan muncul setelah setup.
   - Catatan Linux: `chmod +x setup.sh launch.sh` huruf kecil, jalankan `./script.sh`, jangan `. script.sh` dari fish.
   - Catatan bahwa `.venv` dan `.env-active` tidak masuk git.
@@ -105,13 +107,44 @@ Dua opsi yang diajukan:
 
 Keputusan yang dibutuhkan dari user: A, B, keduanya, atau tidak ada untuk sementara. Tidak ada perubahan kode untuk opsi ini sebelum keputusan.
 
+### 5. Entry point: TUI sebagai default, CLI lewat `--cli`
+
+Reported by given (author of PR #6). `src/main.py` saat ini di `main`, `origin/main`, dan branch ini:
+
+```python
+if "--tui" in argv:
+    run_tui(app)
+else:
+    run_cli(app)
+```
+
+Itu membuat CLI sebagai default dan TUI sebagai opsi. Maksud given: TUI default, CLI tetap ada sebagai opsi `--cli`, tidak dihapus. Logika target:
+
+```python
+if "--cli" in argv:
+    run_cli(app)
+else:
+    run_tui(app)
+```
+
+Perubahan yang diperlukan:
+- `src/main.py`: flip dispatch seperti di atas. Update `USAGE` dari `usage: python -m src.main [--tui]` menjadi `usage: python -m src.main [--cli]`, dan jelaskan bahwa TUI adalah default.
+- `--help`/`-h` tetap bekerja. Putuskan apakah `--tui` tetap diterima sebagai alias no-op agar perintah lama tidak rusak. Rekomendasi: terima sebagai no-op, tapi tidak ditampilkan di help.
+- `tests/test_main.py`: tambah test dispatch (default memanggil `run_tui`, `--cli` memanggil `run_cli`, `--help` mencetak usage baru). Test saat ini belum meng-cover dispatch `main()`.
+- `docs/run.md` dan `README.md`: update contoh agar TUI default dan `--cli` sebagai opsi.
+
+Ini membalik item 2 yang menyebut "CLI by default, TUI when `--tui` is passed". Launcher sekarang default TUI dan menerima `--cli`. `--tui` menjadi alias untuk jalur default.
+
+Risiko untuk dikonfirmasi sebelum implementasi: TUI saat ini hang di Fedora dengan satu core penuh (sudah dinyatakan out of scope). Dengan TUI sebagai default, setiap launch di Fedora akan kena hang kecuali `--cli` dipakai. Ini masalah TUI/kolaborator, tapi perubahan default mengubah siapa yang terdampak.
+
 ## Definition of done
 
 - `setup.*` idempoten, dua jalur (conda / venv), mencetak `Env is ready`, tidak menjalankan aplikasi.
-- `launch.*` punya `--help`, `--tui`, `--no-build`; default auto-setup; flag tidak dikenal ditolak; tidak meng-commit mode eksekusi `.sh`.
+- `launch.*` punya `--help`, `--cli`, `--no-setup`; `--tui` diterima sebagai alias; default auto-setup lalu TUI; flag tidak dikenal ditolak; tidak meng-commit mode eksekusi `.sh`.
 - `docs/build.md` direname menjadi `docs/run.md`; semua referensi diperbarui; isi mencakup flag dan dua jalur setup.
 - Keputusan distribusi (A/B) dicatat di plan ini setelah user memilih; belum ada implementasi.
-- Test tetap lulus di Windows dan Fedora; WSL perlu dijalankan setup dulu.
+- Entry point memakai TUI sebagai default dan `--cli` sebagai opsi, dengan test dispatch di `tests/test_main.py`.
+- Test tetap lulus di Windows dan Fedora. WSL tidak diuji.
 
 ## Constraints
 
