@@ -66,7 +66,7 @@ Perilaku akhir:
   - Flag tidak dikenal: cetak help ke stderr, exit 1.
 - Default (tanpa flag): panggil setup yang sesuai dulu (`setup.sh` atau `setup.ps1`), lalu luncurkan aplikasi. Karena setup idempoten, ini aman tiap kali launch.
 - Setelah setup selesai, launcher membaca `.env-active` dan memilih interpreter:
-  - `conda`: `conda run -n directp2p python -m src.main [flag]`.
+  - `conda`: `conda activate directp2p`, cek aktif lewat `conda env list`, lalu `python -m src.main [flag]` langsung. Jangan pakai `conda run` untuk launcher karena mengganggu TUI.
   - `venv`: `.venv/Scripts/python.exe -m src.main [flag]` atau `.venv/bin/python -m src.main [flag]`.
 - Validasi environment: setelah setup, launcher cek bahwa env yang tercatat di `.env-active` benar-benar ada (conda env `directp2p` terdaftar, atau `.venv/bin/python` / `.venv\Scripts\python.exe` ada). Jika tidak ada, jalankan setup otomatis (kecuali `--no-setup`) atau error jelas. Jangan hanya percaya pada marker.
 - Jika `.env-active` tidak ada setelah setup, error jelas, bukan "Run setup first" diam-diam.

@@ -74,7 +74,11 @@ $extra = @()
 if ($cli) { $extra += '--cli' }
 
 if ($kind -eq 'conda') {
-    conda run -n directp2p python -m src.main @extra
+    conda activate directp2p
+    if (-not $?) { Write-Error "Failed to activate conda env directp2p"; exit 1 }
+    $active = conda env list | Where-Object { $_ -match '\*' -and $_ -match 'directp2p' }
+    if (-not $active) { Write-Error "Conda env directp2p is not active"; exit 1 }
+    & python -m src.main @extra
 } else {
     & .venv\Scripts\python.exe -m src.main @extra
 }
