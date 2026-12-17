@@ -1,8 +1,10 @@
+import json
 import unittest
 
 from src.network.protocol import (
     MAX_HEADER,
     ProtocolError,
+    header_size,
     recv_message,
     send_message,
     validate,
@@ -74,6 +76,34 @@ def skip(**overrides):
     return msg
 
 
+def file_entry(**overrides):
+    entry = {"file_id": FILE_ID, "name": "a.txt", "size": 3, "sha256": "a" * 64}
+    entry.update(overrides)
+    return entry
+
+
+def offer(**overrides):
+    msg = {
+        "type": "OFFER",
+        "protocol_version": 1,
+        "transfer_id": TRANSFER_ID,
+        "sender_device_id": TRANSFER_ID,
+        "receiver_device_id": FILE_ID,
+        "files": [file_entry()],
+    }
+    msg.update(overrides)
+    return msg
+
+
+def padded_offer(target_bytes):
+    # Extra keys are accepted by validate, so padding can hit an exact header size.
+    base = offer()
+    pad = target_bytes - header_size(base) - len(',"pad":""')
+    msg = offer(pad="x" * pad)
+    assert header_size(msg) == target_bytes, (header_size(msg), target_bytes)
+    return msg
+
+
 class ProtocolTests(unittest.TestCase):
     def test_round_trip(self):
         sender = FakeSocket()
@@ -135,6 +165,78 @@ class ProtocolTests(unittest.TestCase):
         }
         with self.assertRaises(ProtocolError):
             validate(offer)
+
+    def test_offer_plain_still_valid(self):
+        validate(offer())
+
+    def test_folder_offer_valid(self):
+        validate(
+            offer(
+                root_name="Project",
+                directories=["assets/empty", "src/nested/empty"],
+                files=[file_entry(relative_path="assets/logo.png")],
+            )
+        )
+
+    def test_root_name_must_be_non_empty_string(self):
+        for value in (5, "", None, ["a"]):
+            with self.subTest(value=value):
+                with self.assertRaises(ProtocolError):
+                    validate(offer(root_name=value))
+
+    def test_directories_must_be_list_of_non_empty_strings(self):
+        for value in ("not-a-list", 5, [1], [""], ["a", ""], None):
+            with self.subTest(value=value):
+                with self.assertRaises(ProtocolError):
+                    validate(offer(directories=value))
+
+    def test_directories_may_be_empty(self):
+        validate(offer(directories=[]))
+
+    def test_relative_path_must_be_non_empty_string(self):
+        for value in (5, "", None, ["a"]):
+            with self.subTest(value=value):
+                with self.assertRaises(ProtocolError):
+                    validate(offer(files=[file_entry(relative_path=value)]))
+
+    def test_empty_files_without_root_name_rejected(self):
+        with self.assertRaises(ProtocolError):
+            validate(offer(files=[]))
+
+    def test_empty_files_with_root_name_accepted(self):
+        validate(offer(files=[], root_name="Project"))
+        validate(offer(files=[], root_name="Project", directories=["empty"]))
+
+    def test_offer_accepts_non_ascii_name(self):
+        msg = offer(files=[file_entry(name="café.txt", relative_path="sub/café.txt")])
+        validate(msg)
+        raw = json.dumps(msg, separators=(",", ":"))
+        self.assertEqual(header_size(msg), len(raw.encode("utf-8")))
+        sender = FakeSocket()
+        send_message(sender, msg)
+        header, _ = recv_message(FakeSocket(bytes(sender.outgoing)))
+        self.assertEqual(header["files"][0]["name"], "café.txt")
+
+    def test_header_size_boundary_below_limit(self):
+        msg = padded_offer(MAX_HEADER - 1)
+        sender = FakeSocket()
+        send_message(sender, msg)
+        header, payload = recv_message(FakeSocket(bytes(sender.outgoing)))
+        self.assertEqual(header["type"], "OFFER")
+        self.assertEqual(payload, b"")
+
+    def test_header_size_boundary_at_limit(self):
+        msg = padded_offer(MAX_HEADER)
+        sender = FakeSocket()
+        send_message(sender, msg)
+        header, payload = recv_message(FakeSocket(bytes(sender.outgoing)))
+        self.assertEqual(header["type"], "OFFER")
+        self.assertEqual(payload, b"")
+
+    def test_header_size_boundary_above_limit(self):
+        msg = padded_offer(MAX_HEADER + 1)
+        with self.assertRaises(ProtocolError):
+            send_message(FakeSocket(), msg)
 
     def test_resume_reject_reason(self):
         msg = {

@@ -34,17 +34,22 @@ src/
 |   |-- protocol.py    framing TCP: length prefix + JSON header + payload
 |   |-- listener.py    TCP listener port 38471
 |   `-- discovery.py   UDP discovery port 38470
+|-- picker.py          dialog Tkinter untuk memilih file dan folder
 |-- storage/
 |   |-- __init__.py    export publik storage
 |   |-- errors.py      exception hierarchy storage
 |   |-- models.py      dataclass record storage
 |   `-- store.py       schema SQLite, pragma, transaksi, Storage API
-`-- transfer/
+|-- transfer/
+|   |-- __init__.py
+|   |-- folder_scan.py  scan folder rekursif: file reguler, direktori kosong, validasi path
+|   |-- part_file.py   penulis .part: durability chunk dan recovery checkpoint
+|   |-- receiver.py    mesin penerima: OFFER, CHUNK/ACK, verifikasi, finalisasi
+|   |-- sender.py      mesin pengirim: OFFER/ACCEPT, CHUNK Stop-and-Wait, COMPLETE
+|   `-- state.py       model lifecycle sesi/file, transisi dan guard (pure)
+`-- tui/
     |-- __init__.py
-    |-- part_file.py   penulis .part: durability chunk dan recovery checkpoint
-    |-- receiver.py    mesin penerima: OFFER, CHUNK/ACK, verifikasi, finalisasi
-    |-- sender.py      mesin pengirim: OFFER/ACCEPT, CHUNK Stop-and-Wait, COMPLETE
-    `-- state.py       model lifecycle sesi/file, transisi dan guard (pure)
+    `-- app.py         layar Textual: device list, main, send, offer, history
 ```
 
 ## tests/
@@ -56,6 +61,7 @@ tests/
 |-- test_application_integration.py
 |-- test_discovery.py
 |-- test_file_integrity.py
+|-- test_folder_scan.py
 |-- test_listener.py
 |-- test_main.py
 |-- test_part_file.py
@@ -63,7 +69,8 @@ tests/
 |-- test_receiver.py
 |-- test_sender.py
 |-- test_state.py
-`-- test_storage.py
+|-- test_storage.py
+`-- test_tui.py
 ```
 
 ## Aturan penempatan file transfer

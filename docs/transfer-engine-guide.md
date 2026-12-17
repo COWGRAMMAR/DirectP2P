@@ -40,22 +40,27 @@ Engineer 3 (engine dan storage) mengurus:
 
 ## B. Alur penggunaan
 
-### Kirim file
+### Kirim file atau folder
 
 1. Panggil `get_devices()` untuk mendapat daftar peer. Setiap item berisi `device_id`, `device_name`, `ip`, `tcp_port`, `online`.
-2. Pilih peer yang `online`, lalu panggil `send_files(device_id, paths)`.
-3. `send_files` langsung kembali. Pekerjaan berjalan di worker thread yang memanggil `Sender.send`.
-4. Sender membuat sesi `AwaitingApproval`, mengirim `OFFER`, lalu menunggu `ACCEPT` atau `REJECT`.
-5. Event `transfer_updated` muncul dari poller setiap 1 detik saat ringkasan berubah. Event `transfer_finished` muncul saat worker selesai.
+2. Pilih peer yang `online`, lalu panggil `send_paths(device_id, paths)`. Satu path direktori diteruskan ke `send_folder`; daftar file reguler diteruskan ke `send_files`. `send_folder(device_id, root)` dan `send_files(device_id, paths)` juga tersedia langsung.
+3. Pengiriman langsung kembali. Pekerjaan berjalan di worker thread yang memanggil `Sender.send`.
+4. Untuk folder, worker memindai isi root lebih dulu dengan `scan_folder`, lalu meneruskan hasilnya lewat parameter `folder` pada `Sender.send`.
+5. Sender membuat sesi `AwaitingApproval`, mengirim `OFFER`, lalu menunggu `ACCEPT` atau `REJECT`.
+6. Event `transfer_updated` muncul dari poller setiap 1 detik saat ringkasan berubah. Event `transfer_finished` muncul saat worker selesai.
 
-`paths` harus file yang sudah ada. `send_files` tidak menerima folder.
+`send_paths` menerima satu folder atau daftar file reguler, tidak keduanya sekaligus; campuran ditolak `ApplicationError`. Root folder harus direktori yang ada, bukan symlink, dan di dalam allowlist bila allowlist aktif. `send_files` tetap hanya menerima file.
+
+CLI menyediakan `send <peer-index> <path|folder> [path...]`, `send <peer-index> --pick-folder`, dan `sendfolder <peer-index> [path|--pick]`.
 
 ### Terima atau tolak transfer
 
-1. Event `offer_received` membawa `transfer_id`, `peer_device_id`, dan `files` (daftar dict dengan `file_id`, `name`, `size`, `sha256`).
+1. Event `offer_received` membawa `transfer_id`, `peer_device_id`, `root_name`, `directory_count`, dan `files` (daftar dict dengan `file_id`, `name`, `size`, `sha256`, dan `relative_path` bila path relatif berbeda dari nama).
 2. UI memanggil `accept_transfer()` atau `reject_transfer()`.
 3. Ada batas waktu `Application.APPROVAL_TIMEOUT`, yaitu 15 detik. Jika tidak ada keputusan sampai batas itu, offer dianggap ditolak.
 4. `accept_transfer()` dan `reject_transfer()` mengembalikan `False` jika tidak ada offer yang menunggu.
+
+Untuk offer folder, file disimpan di `<receive_dir>/<tanggal-jam>/<root_name>/<relative_path>`. Direktori kosong dari `directories` dibuat setelah approval dan sebelum `ACCEPT`. Offer dengan `files` kosong tetap sah selama `root_name` ada; sesi seperti ini langsung mencapai `Completed` setelah diterima.
 
 `accept_transfer` dan `reject_transfer` tidak menerima `transfer_id`. Keduanya hanya berlaku untuk offer yang sedang menunggu.
 
@@ -65,6 +70,8 @@ Engineer 3 (engine dan storage) mengurus:
 - `get_transfer_status()` memberi snapshot saat dipanggil.
 - Poller berjalan tiap `Application.POLL_INTERVAL`, yaitu 1.0 detik.
 
+Untuk folder, `original_name` berisi path relatif (misalnya `src/main.py`). Direktori tidak masuk `session.files`, jadi progress dihitung dari byte file saja. Folder tanpa file memiliki total 0 dan ditampilkan 100%.
+
 Belum tersedia callback progress per byte, dan belum tersedia method yang memblokir sampai transfer selesai. UI harus menunggu event atau memanggil status berulang.
 
 ### Tangani gagal dan terputus
@@ -72,6 +79,8 @@ Belum tersedia callback progress per byte, dan belum tersedia method yang memblo
 Jika koneksi putus, file dan sesi menjadi `Interrupted`. Jika verifikasi atau error file terjadi, file menjadi `Failed` dan sesi bisa menjadi `Failed`. Pesan terakhir ada di `get_transfer_status()["last_error"]` dan `session["last_error_message"]`.
 
 Untuk transfer masuk, UI bisa memanggil `retry_file()` atau `skip_file()` hanya jika ada file berstatus `Failed`. Untuk transfer keluar, UI bisa memanggil `resume_transfer(transfer_id)` setelah peer kembali online.
+
+Event `transfer_finished` untuk outgoing membawa `status` berisi ringkasan sesi terakhir bila baris sesi ada, termasuk saat transfer gagal, sehingga UI bisa menampilkan hasil parsial. `error` pada event yang sama berisi teks siap tampil; `OfferTooLargeError` dipetakan menjadi pesan yang menyebut batas, ukuran aktual, jumlah file, jumlah direktori, dan saran memisahkan folder.
 
 ### Pause dan resume
 
@@ -137,19 +146,30 @@ Aturan untuk UI:
 |---|---|---|
 | `peers_changed` | `devices` | Daftar peer berubah (dicek tiap 1 detik) |
 | `transfer_updated` | `transfer_id`, `session` | Ringkasan sesi aktif berubah |
-| `offer_received` | `transfer_id`, `peer_device_id`, `files` | Offer masuk dan menunggu keputusan |
+| `offer_received` | `transfer_id`, `peer_device_id`, `files`, `root_name`, `directory_count` | Offer masuk dan menunggu keputusan |
 | `transfer_finished` | `transfer_id`, `direction`, `status`, `error` | Worker keluar selesai, atau handler offer masuk selesai |
 
-### Kirim file
+### Kirim file atau folder
 
 ```python
 devices = app.get_devices()
 online = [d for d in devices if d["online"]]
 if online:
-    app.send_files(online[0]["device_id"], ["C:/kirim/a.pdf"])
+    app.send_paths(online[0]["device_id"], ["C:/kirim/a.pdf"])
+    app.send_paths(online[0]["device_id"], ["C:/kirim/proyek"])
 ```
 
-`send_files` mengembalikan `None`. Keberhasilan dan kegagalan transfer dilaporkan lewat event.
+`send_paths`, `send_files`, dan `send_folder` mengembalikan `None`. Keberhasilan dan kegagalan transfer dilaporkan lewat event.
+
+Untuk menampilkan ringkasan sebelum mengirim folder:
+
+```python
+info = app.preview_folder("C:/kirim/proyek")
+# root_name, file_count, directory_count, total_size,
+# skipped_symlinks, header_bytes, limit_bytes
+if info["header_bytes"] > info["limit_bytes"]:
+    print("offer terlalu besar, pilih folder lebih kecil")
+```
 
 ### Approval
 
@@ -171,7 +191,7 @@ status = app.get_transfer_status()
 
 `session` berisi `transfer_id`, `session_state`, `direction`, `peer_device_id`, `last_error_code`, `last_error_message`, dan `files`. Setiap file berisi `file_id`, `original_name`, `final_name`, `file_state`, `size_bytes`, `offset_bytes`.
 
-`pending_offer` berisi `transfer_id`, `peer_device_id`, dan `files` (daftar nama file).
+`pending_offer` berisi `transfer_id`, `peer_device_id`, `files` (daftar `relative_path` bila ada, selain itu nama file), `root_name`, dan `directory_count`.
 
 ### Riwayat
 
@@ -197,6 +217,9 @@ for record in records:
 | Method | Return | Catatan |
 |---|---|---|
 | `is_busy()` | `bool` | Ada sesi aktif |
+| `send_paths(device_id, paths)` | `None` | Satu folder atau daftar file, tidak campuran |
+| `send_folder(device_id, root)` | `None` | Kirim satu folder, root harus direktori bukan symlink |
+| `preview_folder(root)` | `dict` | Info scan tanpa memulai transfer |
 | `accept_transfer()` | `bool` | Offer menunggu |
 | `reject_transfer()` | `bool` | Offer menunggu |
 | `cancel_transfer()` | `bool` | Hanya arah masuk |
@@ -208,9 +231,10 @@ for record in records:
 ### Informasi yang perlu ditampilkan
 
 - Peer: nama, IP, port, status online.
-- Offer: nama pengirim, daftar nama, ukuran, dan hash file.
+- Offer: nama pengirim, daftar nama, ukuran, dan hash file; untuk folder, `root_name` dan `directory_count`.
 - Sesi: arah, state, error terakhir.
-- File: state, `offset_bytes` dari `size_bytes`.
+- File: state, `offset_bytes` dari `size_bytes`, dan path relatif bila ada.
+- Preview folder: `root_name`, jumlah file, jumlah direktori, total ukuran, symlink yang dilewati, dan peringatan bila `header_bytes` melebihi `limit_bytes`.
 - Kontrol yang relevan dengan arah dan state saat ini; jangan tampilkan tombol yang tidak punya efek.
 
 ### Contoh
@@ -234,7 +258,7 @@ try:
     devices = app.get_devices()
     if devices:
         try:
-            app.send_files(devices[0]["device_id"], ["C:/kirim/a.pdf"])
+            app.send_paths(devices[0]["device_id"], ["C:/kirim/a.pdf"])
         except (BusyError, PeerUnavailableError) as exc:
             print("gagal mengirim", exc)
 finally:
@@ -273,6 +297,16 @@ Skema lengkap dan aturan kolom ada di `docs/storage-contract.md`. Dokumen ini ti
 - Resume dinegosiasikan dengan `RESUME`, `RESUME_ACCEPT`, dan `RESUME_REJECT`; receiver mengirim `receiver_offset` dan `expected_sha256`. Timeout ada di `src/network/protocol.py` (`RESUME_TIMEOUT = 20`).
 - Retry file memakai `reset_file_for_retry` (hanya dari state `Failed`). Hash mismatch mereset offset ke 0; selain itu offset mengikuti checkpoint jika `.part` cukup panjang.
 - Restart: `Application._reconcile_startup` mengubah sesi `Transferring` menjadi `Interrupted`.
+- Receiver menyimpan `original_name` = `OfferFile.path` (relative path bila ada). Resume membandingkannya dengan path dari OFFER; perbedaan menghasilkan `SESSION_MISMATCH`.
+- Sender belum menyimpan `root_name`, `directories`, atau `relative_path`; `_create_session` menyimpan `original_name` = basename. Resume folder karena itu membangun ulang OFFER tanpa metadata folder.
+
+### Folder, path, dan direktori
+
+- `scan_folder` menghasilkan `root_name`, `files` (`ScannedFile.path` dan `relative_path`), `directories` (hanya direktori tanpa file di subtree), dan `skipped_symlinks`. Symlink tidak diikuti.
+- Path wire selalu `/` dan relatif. Receiver menolak backslash, segmen kosong, `.` atau `..`, drive letter, path absolut, reserved name Windows, karakter `:*?"<>|`, titik atau spasi di akhir segmen, segmen lebih dari 255 karakter, dan total lebih dari 1024 karakter.
+- Receiver juga menolak `relative_path` duplikat, `directories` duplikat, path file yang sama dengan direktori atau menjadi induk file lain, dan tabrakan case-insensitive (`casefold`). Pelanggaran menghasilkan REJECT `INVALID_OFFER` sebelum sesi dibuat.
+- `session_dir` menyimpan `.part` datar (`<file_id>.part`), metadata `<transfer-id>.txt`, dan struktur tujuan `root_name/relative_path`. Direktori dibuat setelah approval dan sebelum ACCEPT; kegagalan menghasilkan REJECT `RECEIVER_ERROR` tanpa baris sesi.
+- Direktori bukan entitas state: tidak punya `file_id`, tidak masuk `transfer_files`, dan tidak menerima CHUNK atau ACK.
 
 ### Konsistensi state
 
@@ -337,6 +371,29 @@ finally:
     storage.close()
 ```
 
+### Sender folder langsung
+
+```python
+from src.storage import open_storage
+from src.transfer.folder_scan import scan_folder
+from src.transfer.sender import Sender
+
+storage = open_storage("data/history.db")
+try:
+    scan = scan_folder("C:/kirim/proyek")
+    sender = Sender(storage)
+    result = sender.send(
+        "192.168.1.20",
+        38471,
+        None,
+        receiver_device_id="11111111-1111-1111-1111-111111111111",
+        folder=scan,
+    )
+    print(result.transfer_id, len(scan.files), scan.directory_count)
+finally:
+    storage.close()
+```
+
 ### Receiver langsung
 
 ```python
@@ -377,11 +434,17 @@ finally:
 | Hapus riwayat dari `Application` | belum tersedia |
 | Ubah `receive_dir` saat runtime | tersedia lewat `set_receive_dir(path)` |
 | Resume transfer masuk dari sisi lokal | belum tersedia; `resume_transfer` mengembalikan `False` |
+| Resume folder (`root_name`, `directories`, `relative_path`) | belum tersedia; OFFER resume dibangun dari record file tanpa metadata folder |
+| Pemeriksaan `folder_layout` pada ACCEPT di sender | belum tersedia; receiver mengirim field itu untuk offer folder, sender belum membacanya |
 
 ### Perilaku yang perlu diperhatikan
 
 - Hanya satu sesi aktif pada satu waktu. `BusyError` muncul jika UI memulai transfer kedua.
-- `send_files` asinkron. Selesai atau gagal hanya terlihat dari event.
+- `send_files`, `send_folder`, dan `send_paths` asinkron. Selesai atau gagal hanya terlihat dari event.
+- Satu folder root per sesi. `send_paths` menolak campuran file dan folder; multi-file plain tetap satu sesi.
+- Folder dengan `files` kosong tetap menghasilkan OFFER selama `root_name` ada. Receiver membuat root dan direktori kosong, lalu sesi mencapai `Completed`.
+- `.part` tetap datar di `session_dir` dengan nama `<file_id>.part`; file final berada di subfolder `root_name/relative_path`.
+- Scanner melewati symlink dan menghitungnya di `skipped_symlinks`; preview dan pengiriman melakukan scan terpisah.
 - Approval offer kedaluwarsa setelah 15 detik.
 - Nama file yang bentrok selalu ditangani dengan `rename` di `Application`.
 - Direktori penerima default `DIRECTP2P_RECEIVE_DIR` atau `~/Downloads/DirectP2P`; setiap transfer mendapat subfolder `<tanggal_jam>` berisi `<transfer-id>.txt` dan file terima.

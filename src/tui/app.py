@@ -1,3 +1,4 @@
+import asyncio
 import os
 import shlex
 import time
@@ -21,7 +22,7 @@ from textual.widgets import (
 
 HELP = (
     "commands: help | devices | dest [path|--pick] | "
-    "send <path> [path...] | send --pick | "
+    "send <path|folder> [path...] | send --pick | send --pick-folder | "
     "accept | reject | conflict <overwrite|rename|skip> | cancel | pause | "
     "retry | skip | resume <transfer-id> [file-id] | pending | status | "
     "history [n] | back | quit"
@@ -35,6 +36,7 @@ STATE_STYLE = {
     "Cancelled": "grey62",
     "Rejected": "grey62",
 }
+
 
 def _format_size(size):
     size = float(size or 0)
@@ -50,6 +52,7 @@ def _format_date(ns):
     if not ns:
         return "-"
     return datetime.fromtimestamp(ns / 1e9).strftime("%Y-%m-%d %H:%M")
+
 
 def _split_command(line):
     if os.name == "nt":
@@ -75,17 +78,35 @@ def _choose_destination(application):
 class OfferScreen(ModalScreen[bool]):
     BINDINGS = [Binding("y", "accept", "Accept"), Binding("n", "reject", "Reject")]
 
-    def __init__(self, transfer_id, peer_device_id, files):
+    def __init__(
+        self, transfer_id, peer_device_id, files, root_name=None, directory_count=0
+    ):
         super().__init__()
         self.transfer_id = transfer_id
         self.peer_device_id = peer_device_id
         self.files = files
+        self.root_name = root_name
+        self.directory_count = directory_count
 
     def compose(self) -> ComposeResult:
-        names = "\n".join("  " + f.get("name", "?") for f in self.files)
+        if self.root_name is not None:
+            total = sum(f.get("size") or 0 for f in self.files)
+            lines = [
+                "Folder: {}".format(self.root_name),
+                "{} file(s), {} directory(es), {}".format(
+                    len(self.files), self.directory_count, _format_size(total)
+                ),
+            ]
+            lines.extend(
+                "  " + (f.get("relative_path") or f.get("name", "?"))
+                for f in self.files
+            )
+        else:
+            lines = ["{} file(s):".format(len(self.files))]
+            lines.extend("  " + f.get("name", "?") for f in self.files)
         yield Vertical(
             Label("Incoming transfer from {}".format(self.peer_device_id)),
-            Static("{} file(s):\n{}".format(len(self.files), names)),
+            Static("\n".join(lines), id="offer-summary"),
             Horizontal(
                 Button("Accept", variant="success", id="accept"),
                 Button("Reject", variant="error", id="reject"),
@@ -137,6 +158,9 @@ class SendScreen(ModalScreen[list]):
     def __init__(self, peer_name):
         super().__init__()
         self.peer_name = peer_name
+        self.mode = "files"
+        self._picked = None
+        self._picked_text = ""
 
     def compose(self) -> ComposeResult:
         yield Vertical(
@@ -144,15 +168,57 @@ class SendScreen(ModalScreen[list]):
             Input(placeholder="path1;path2", id="paths"),
             Horizontal(
                 Button("Pick files", id="pick"),
+                Button("Pick folder", id="pick-folder"),
                 Button("Send", variant="primary", id="send"),
                 Button("Cancel", id="cancel"),
             ),
+            Static("", id="preview"),
             Static("", id="error"),
         )
 
     def _paths(self):
         raw = self.query_one("#paths", Input).value
+        # Picked paths bypass the ';' split so a ';' in a real path is not a delimiter.
+        if self._picked is not None and raw == self._picked_text:
+            return list(self._picked)
         return [p.strip() for p in raw.replace("\n", ";").split(";") if p.strip()]
+
+    def _set_paths(self, paths):
+        self._picked = list(paths)
+        self._picked_text = ";".join(paths)
+        self.query_one("#paths", Input).value = self._picked_text
+
+    def _start_preview(self, path):
+        self.query_one("#preview", Static).update("scanning...")
+        self.run_worker(self._preview(path), exit_on_error=False)
+
+    async def _preview(self, path):
+        try:
+            data = await asyncio.to_thread(self.app.application.preview_folder, path)
+        except Exception as exc:
+            self.query_one("#error", Static).update(
+                "preview unavailable: {}".format(exc)
+            )
+            return
+        lines = [
+            "Folder: {}".format(data["root_name"]),
+            "Files: {}   Directories: {}   Size: {}".format(
+                data["file_count"],
+                data["directory_count"],
+                _format_size(data["total_size"]),
+            ),
+        ]
+        if data["skipped_symlinks"]:
+            lines.append(
+                "Warning: {} symlink(s) skipped".format(data["skipped_symlinks"])
+            )
+        if data["header_bytes"] > data["limit_bytes"]:
+            lines.append(
+                "Warning: offer is {} bytes, limit {} bytes; split the folder".format(
+                    data["header_bytes"], data["limit_bytes"]
+                )
+            )
+        self.query_one("#preview", Static).update("\n".join(lines))
 
     def _submit(self):
         paths = self._paths()
@@ -180,7 +246,23 @@ class SendScreen(ModalScreen[list]):
                 self.query_one("#error", Static).update("picker: {}".format(exc))
                 return
             if picked:
-                self.query_one("#paths", Input).value = ";".join(picked)
+                self.mode = "files"
+                self._set_paths(picked)
+        elif button_id == "pick-folder":
+            try:
+                from src.picker import pick_directory
+
+                picked = pick_directory(title="Select source folder")
+            except Exception as exc:
+                self.query_one("#error", Static).update(
+                    "folder picker unavailable: {}".format(exc)
+                )
+                return
+            if not picked:
+                return
+            self.mode = "folder"
+            self._set_paths([picked])
+            self._start_preview(picked)
 
 
 class HistoryScreen(ModalScreen[None]):
@@ -246,6 +328,7 @@ class HistoryScreen(ModalScreen[None]):
         event.stop()
         record = self._records[int(event.row_key.value)]
         self.app.push_screen(HistoryDetailScreen(record))
+
 
 class HistoryDetailScreen(ModalScreen[None]):
     BINDINGS = [Binding("escape", "close", "Close")]
@@ -346,7 +429,6 @@ class DeviceListScreen(Screen):
                 "No devices found. Waiting for nearby devices...",
                 id="devices-hint",
             ),
-
             Static("TRANSFER ACTIVITY", classes="section-title"),
             Container(
                 Static(
@@ -355,7 +437,6 @@ class DeviceListScreen(Screen):
                 ),
                 id="transfer-container",
             ),
-
             Static("DESTINATION", classes="section-title"),
             Horizontal(
                 Static(
@@ -365,7 +446,7 @@ class DeviceListScreen(Screen):
                 ),
                 Button("Change Folder", id="btn-dest"),
                 id="destination-container",
-            )
+            ),
         )
 
         yield Footer()
@@ -395,9 +476,7 @@ class DeviceListScreen(Screen):
             else "No devices found. Waiting for nearby devices..."
         )
         destination = self.app.application.get_receive_dir()
-        self.query_one("#destination", Static).update(
-            f"destination: {destination}"
-        )
+        self.query_one("#destination", Static).update(f"destination: {destination}")
 
     def _selected_device(self):
         table = self.query_one("#peers", DataTable)
@@ -513,8 +592,17 @@ class MainScreen(Screen):
             total = sum(f.get("size_bytes") or 0 for f in files)
             done = sum(f.get("offset_bytes") or 0 for f in files)
             percent = 100 if total == 0 else int(done / total * 100)
-            text = "{} {}% ({}/{})".format(
-                session.get("session_state"), percent, done, total
+            completed = sum(1 for f in files if f.get("file_state") == "Completed")
+            active = next(
+                (f for f in files if f.get("file_state") != "Completed"),
+                files[-1] if files else None,
+            )
+            text = "{} {}% ({}/{} files) {}".format(
+                session.get("session_state"),
+                percent,
+                completed,
+                len(files),
+                active.get("original_name") if active else "-",
             )
         else:
             text = "no active transfer"
@@ -586,13 +674,12 @@ class MainScreen(Screen):
                 self.write(
                     "cancelled"
                     if app.cancel_transfer()
-                    else "no active incoming transfer"
+                    else "no active incoming transfer "
+                    "(incoming-only; outgoing cancel is not supported yet)"
                 )
             elif command == "pause":
                 self.write(
-                    "pausing"
-                    if app.pause_transfer()
-                    else "no active incoming transfer"
+                    "pausing" if app.pause_transfer() else "no active incoming transfer"
                 )
             elif command == "retry":
                 self.write("retry requested" if app.retry_file() else "no failed file")
@@ -653,18 +740,41 @@ class MainScreen(Screen):
             if not paths:
                 self.write("no files selected")
                 return
+        elif paths == ["--pick-folder"]:
+            try:
+                from src.picker import pick_directory
+
+                selected = pick_directory(title="Select source folder")
+            except Exception as exc:
+                self.write("folder picker unavailable: {}".format(exc))
+                return
+            if not selected:
+                self.write("no folder selected")
+                return
+            paths = [selected]
         elif not paths:
-            self.write("usage: send <path> [path...] | send --pick")
-            return
-        try:
-            self.app.application.send_files(self.device["device_id"], paths)
             self.write(
-                "sending {} file(s) to {}".format(
-                    len(paths), self.device.get("device_name")
-                )
+                "usage: send <path|folder> [path...] | send --pick | send --pick-folder"
             )
+            return
+        self._send_paths(paths)
+
+    def _send_paths(self, paths):
+        device_id = self.device["device_id"]
+        peer = self.device.get("device_name")
+        try:
+            self.app.application.send_paths(device_id, paths)
         except Exception as exc:
             self.write(str(exc))
+            return
+        if len(paths) == 1 and os.path.isdir(paths[0]):
+            self.write(
+                "sending folder {} to {}".format(
+                    os.path.basename(os.path.normpath(paths[0])), peer
+                )
+            )
+        else:
+            self.write("sending {} file(s) to {}".format(len(paths), peer))
 
     def _command_dest(self, args):
         app = self.app.application
@@ -708,9 +818,7 @@ class MainScreen(Screen):
         self.write("direction: {}".format(status.get("direction") or "-"))
         self.write("transfer: {}".format(status.get("transfer_id") or "-"))
         self.write("state: {}".format(session.get("session_state") or "-"))
-        self.write(
-            "destination: {}".format(self.app.application.get_receive_dir())
-        )
+        self.write("destination: {}".format(self.app.application.get_receive_dir()))
         conflict = status.get("pending_conflict")
         if conflict:
             self.write(
@@ -718,25 +826,31 @@ class MainScreen(Screen):
                     conflict.get("name"), conflict.get("destination")
                 )
             )
+        offer = status.get("pending_offer")
+        if offer:
+            paths = offer.get("files") or []
+            self.write(
+                "pending_offer: root={} files={} first={}".format(
+                    offer.get("root_name") or "-",
+                    len(paths),
+                    paths[0] if paths else "-",
+                )
+            )
+        files = session.get("files") or []
+        if files:
+            active = next(
+                (f for f in files if f.get("file_state") != "Completed"), files[-1]
+            )
+            self.write("active_file: {}".format(active.get("original_name") or "-"))
         self.write("last_error: {}".format(status.get("last_error") or "-"))
 
     def action_send(self):
         def done(paths):
             if not paths:
                 return
-            try:
-                self.app.application.send_files(self.device["device_id"], paths)
-                self.write(
-                    "sending {} file(s) to {}".format(
-                        len(paths), self.device.get("device_name")
-                    )
-                )
-            except Exception as exc:
-                self.write(str(exc))
+            self._send_paths(paths)
 
-        self.app.push_screen(
-            SendScreen(self.device.get("device_name") or "peer"), done
-        )
+        self.app.push_screen(SendScreen(self.device.get("device_name") or "peer"), done)
 
     def action_accept(self):
         if not self.app.application.accept_transfer():
@@ -752,7 +866,10 @@ class MainScreen(Screen):
 
     def action_cancel(self):
         if not self.app.application.cancel_transfer():
-            self.write("no active incoming transfer")
+            self.write(
+                "no active incoming transfer "
+                "(incoming-only; outgoing cancel is not supported yet)"
+            )
 
     def action_retry(self):
         if not self.app.application.retry_file():
@@ -891,11 +1008,15 @@ class DirectP2PApp(App):
         if event.kind == "transfer_finished":
             error = event.data.get("error")
             status = event.data.get("status") or {}
-            state = status.get("session_state") or "Failed" if error else "Completed"
+            state = status.get("session_state") or ("Failed" if error else "Completed")
             text = "Transfer {}".format(state.lower())
             if error:
                 text += ": {}".format(error)
-            self._set_transfer_text(text,state=state)
+            files = status.get("files") or []
+            if files:
+                completed = sum(1 for f in files if f.get("file_state") == "Completed")
+                text += " ({}/{} file(s))".format(completed, len(files))
+            self._set_transfer_text(text, state=state)
         if event.kind == "transfer_finished" and self.main_screen is not None:
             self.main_screen.write(
                 "finished {} error={}".format(
@@ -915,6 +1036,8 @@ class DirectP2PApp(App):
                 data.get("transfer_id"),
                 data.get("peer_device_id"),
                 data.get("files") or [],
+                data.get("root_name"),
+                data.get("directory_count") or 0,
             ),
             done,
         )
@@ -932,7 +1055,7 @@ class DirectP2PApp(App):
         if sessions:
             self.push_screen(InterruptedScreen(sessions))
 
-    def _set_transfer_text(self, text, state = None):
+    def _set_transfer_text(self, text, state=None):
         for screen in self.screen_stack:
             if isinstance(screen, DeviceListScreen):
                 screen.query_one("#transfer-activity", Static).update(
@@ -953,21 +1076,40 @@ class DirectP2PApp(App):
         bar = "█" * filled + "░" * (20 - filled)
 
         verb = "Sending" if session.get("direction") == "outgoing" else "Receiving"
-        name = files[0].get("original_name") if files else "-"
+        active = next(
+            (f for f in files if f.get("file_state") != "Completed"),
+            files[-1] if files else None,
+        )
+        name = active.get("original_name") if active else "-"
+        completed = sum(1 for f in files if f.get("file_state") == "Completed")
         if len(files) > 1:
             name += " (+{} files)".format(len(files) - 1)
+        if len(files) != 1:
+            name += " [{}/{} done]".format(completed, len(files))
         peer_id = session.get("peer_device_id")
         peer = next(
-            (d.get("device_name") for d in self.devices if d.get("device_id") == peer_id),
+            (
+                d.get("device_name")
+                for d in self.devices
+                if d.get("device_id") == peer_id
+            ),
             peer_id,
         )
 
         state = session.get("session_state")
         self._set_transfer_text(
             "{}: {} ({})\nPeer: {}\n{} {:.0f}%   {:.1f} MB/s   ETA {:02d}:{:02d}".format(
-                verb, name, state, peer, bar, percent, speed / 1048576.0, eta // 60, eta % 60
+                verb,
+                name,
+                state,
+                peer,
+                bar,
+                percent,
+                speed / 1048576.0,
+                eta // 60,
+                eta % 60,
             ),
-            state
+            state,
         )
 
     def action_quit_app(self):

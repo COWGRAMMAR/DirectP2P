@@ -6,6 +6,7 @@ import threading
 import time
 import unittest
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -18,10 +19,17 @@ from src.app import (
     PeerUnavailableError,
 )
 from src.network.listener import PortUnavailable
-from src.network.protocol import PROTOCOL_VERSION, recv_message, send_message
+from src.network.protocol import (
+    MAX_HEADER,
+    PROTOCOL_VERSION,
+    header_size,
+    recv_message,
+    send_message,
+)
 from src.storage import Storage, StorageError, open_storage
 from src.storage.models import TransferFileRecord, TransferRecord
 from src.transfer import sender
+from src.transfer.folder_scan import scan_folder
 from src.transfer.state import FileState, SessionState
 
 
@@ -534,6 +542,67 @@ class ApplicationTestCase(unittest.TestCase):
             storage.close()
         self.assertEqual(detail.transfer.session_state, SessionState.Completed)
 
+    def test_folder_offer_approval_shows_relative_path(self):
+        self.app.start()
+        receiver_id = self._device_id()
+        events = self._events()
+        transfer_id = str(uuid.uuid4())
+        entry = file_entry("hello.txt", b"data")
+        entry["relative_path"] = "2024/hello.txt"
+        offer = make_offer(transfer_id, str(uuid.uuid4()), receiver_id, [entry])
+        offer["root_name"] = "album"
+        offer["directories"] = ["empty"]
+        results = {}
+        client = threading.Thread(
+            target=self._client_send_offer,
+            args=(self.port, offer, results),
+            daemon=True,
+        )
+        client.start()
+        self.assertTrue(
+            wait_until(lambda: any(e.kind == "offer_received" for e in events))
+        )
+        event = next(e for e in events if e.kind == "offer_received")
+        shown = event.data["files"]
+        self.assertEqual(shown[0]["name"], "hello.txt")
+        self.assertEqual(shown[0]["relative_path"], "2024/hello.txt")
+        self.assertEqual(event.data["root_name"], "album")
+        self.assertEqual(event.data["directory_count"], 1)
+        pending = self.app.get_transfer_status()["pending_offer"]
+        self.assertEqual(pending["root_name"], "album")
+        self.assertEqual(pending["directory_count"], 1)
+        self.assertTrue(self.app.reject_transfer())
+        client.join(5)
+        self.assertEqual(results.get("response", {}).get("reason"), "REJECTED")
+
+    def test_plain_offer_approval_has_no_relative_path(self):
+        self.app.start()
+        receiver_id = self._device_id()
+        events = self._events()
+        transfer_id = str(uuid.uuid4())
+        entry = file_entry("hello.txt", b"data")
+        offer = make_offer(transfer_id, str(uuid.uuid4()), receiver_id, [entry])
+        results = {}
+        client = threading.Thread(
+            target=self._client_send_offer,
+            args=(self.port, offer, results),
+            daemon=True,
+        )
+        client.start()
+        self.assertTrue(
+            wait_until(lambda: any(e.kind == "offer_received" for e in events))
+        )
+        event = next(e for e in events if e.kind == "offer_received")
+        shown = event.data["files"]
+        self.assertEqual(set(shown[0]), {"file_id", "name", "size", "sha256"})
+        self.assertIsNone(event.data["root_name"])
+        self.assertEqual(event.data["directory_count"], 0)
+        pending = self.app.get_transfer_status()["pending_offer"]
+        self.assertIsNone(pending["root_name"])
+        self.assertEqual(pending["directory_count"], 0)
+        self.assertTrue(self.app.reject_transfer())
+        client.join(5)
+
     def test_incoming_reject(self):
         self.app.start()
         receiver_id = self._device_id()
@@ -719,10 +788,12 @@ class ApplicationTestCase(unittest.TestCase):
         go.set()
         self.assertTrue(
             wait_until(
-                lambda: (self.app.get_transfer_status().get("session") or {}).get(
-                    "session_state"
+                lambda: (
+                    (self.app.get_transfer_status().get("session") or {}).get(
+                        "session_state"
+                    )
+                    == "Paused"
                 )
-                == "Paused"
             )
         )
         self.assertTrue(self.app.resume_transfer(transfer_id))
@@ -874,6 +945,281 @@ class ApplicationTestCase(unittest.TestCase):
             self.app.send_files(peer_id, [str(Path(self._tmp.name) / "missing.txt")])
         self.assertFalse(self.app.is_busy())
         self.app.reject_transfer()
+
+    def test_send_folder_not_running(self):
+        folder = Path(self._tmp.name) / "folder"
+        folder.mkdir()
+        with self.assertRaises(NotRunningError):
+            self.app.send_folder(str(uuid.uuid4()), str(folder))
+
+    def test_send_folder_rejects_non_directory(self):
+        self.app.start()
+        peer_id = str(uuid.uuid4())
+        self._add_peer(peer_id, 5101)
+        path = Path(self._tmp.name) / "not-a-folder.txt"
+        path.write_bytes(b"x")
+        with self.assertRaises(ApplicationError):
+            self.app.send_folder(peer_id, str(path))
+        self.assertFalse(self.app.is_busy())
+
+    def test_send_folder_offer_too_large_reports_error(self):
+        peer_id = str(uuid.uuid4())
+        self._add_peer(peer_id, 5102)
+        self.app.start()
+        events = self._events()
+        folder = Path(self._tmp.name) / "big"
+        folder.mkdir()
+        for index in range(250):
+            (folder / "file-{:03d}.txt".format(index)).write_bytes(b"")
+
+        self.app.send_folder(peer_id, str(folder))
+
+        self.assertTrue(
+            wait_until(lambda: any(e.kind == "transfer_finished" for e in events))
+        )
+        finished = next(e for e in events if e.kind == "transfer_finished")
+        error = finished.data["error"]
+        self.assertIn("32768", error)
+        self.assertIn("250 file(s)", error)
+        self.assertIn("0 directory(es)", error)
+        self.assertIn("smaller folder", error)
+        self.assertIn("separately", error)
+        self.assertNotIn("OfferTooLargeError", error)
+        self.assertTrue(wait_until(lambda: not self.app.is_busy()))
+
+    def test_send_folder_rejects_missing_root(self):
+        self.app.start()
+        peer_id = str(uuid.uuid4())
+        self._add_peer(peer_id, 5103)
+        with self.assertRaises(ApplicationError):
+            self.app.send_folder(peer_id, str(Path(self._tmp.name) / "missing"))
+        self.assertFalse(self.app.is_busy())
+
+    def test_send_folder_rejects_symlink_root(self):
+        self.app.start()
+        peer_id = str(uuid.uuid4())
+        self._add_peer(peer_id, 5104)
+        real = Path(self._tmp.name) / "real"
+        real.mkdir()
+        link = Path(self._tmp.name) / "link"
+        try:
+            os.symlink(real, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink not permitted")
+        with self.assertRaises(ApplicationError):
+            self.app.send_folder(peer_id, str(link))
+        self.assertFalse(self.app.is_busy())
+
+    def test_send_folder_rejects_offline_peer(self):
+        self.app.start()
+        peer_id = str(uuid.uuid4())
+        self._add_peer(peer_id, 5105, online=False)
+        folder = Path(self._tmp.name) / "folder"
+        folder.mkdir()
+        with self.assertRaises(PeerUnavailableError):
+            self.app.send_folder(peer_id, str(folder))
+
+    def test_send_folder_rejects_busy_session(self):
+        self.app.start()
+        peer_id = str(uuid.uuid4())
+        self._add_peer(peer_id, 5106)
+        folder = Path(self._tmp.name) / "folder"
+        folder.mkdir()
+        self.assertTrue(self.app._claim("incoming"))
+        try:
+            with self.assertRaises(BusyError):
+                self.app.send_folder(peer_id, str(folder))
+        finally:
+            self.app._release("incoming")
+
+    def test_send_paths_single_file_uses_send_files(self):
+        path = Path(self._tmp.name) / "one.txt"
+        path.write_bytes(b"x")
+        with (
+            mock.patch.object(self.app, "send_files") as send_files,
+            mock.patch.object(self.app, "send_folder") as send_folder,
+        ):
+            self.app.send_paths("peer", [str(path)])
+        send_files.assert_called_once_with("peer", [str(path)])
+        send_folder.assert_not_called()
+
+    def test_send_paths_multiple_files_uses_send_files(self):
+        first = Path(self._tmp.name) / "one.txt"
+        first.write_bytes(b"one")
+        second = Path(self._tmp.name) / "two.txt"
+        second.write_bytes(b"two")
+        with (
+            mock.patch.object(self.app, "send_files") as send_files,
+            mock.patch.object(self.app, "send_folder") as send_folder,
+        ):
+            self.app.send_paths("peer", [str(first), str(second)])
+        send_files.assert_called_once_with("peer", [str(first), str(second)])
+        send_folder.assert_not_called()
+
+    def test_send_paths_single_folder_uses_send_folder(self):
+        folder = Path(self._tmp.name) / "folder"
+        folder.mkdir()
+        with (
+            mock.patch.object(self.app, "send_files") as send_files,
+            mock.patch.object(self.app, "send_folder") as send_folder,
+        ):
+            self.app.send_paths("peer", [str(folder)])
+        send_folder.assert_called_once_with("peer", str(folder))
+        send_files.assert_not_called()
+
+    def test_send_paths_rejects_mixed_file_and_folder(self):
+        path = Path(self._tmp.name) / "one.txt"
+        path.write_bytes(b"x")
+        folder = Path(self._tmp.name) / "folder"
+        folder.mkdir()
+        with self.assertRaises(ApplicationError):
+            self.app.send_paths("peer", [str(path), str(folder)])
+
+    def test_send_paths_symlink_to_file_is_not_a_file(self):
+        target = Path(self._tmp.name) / "target.txt"
+        target.write_bytes(b"x")
+        link = Path(self._tmp.name) / "link.txt"
+        try:
+            os.symlink(target, link)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink not permitted")
+        with self.assertRaises(ApplicationError):
+            self.app.send_paths("peer", [str(link)])
+
+    def test_send_worker_scans_folder_once_and_passes_it_to_sender(self):
+        folder = Path(self._tmp.name) / "scan"
+        folder.mkdir()
+        scanned = object()
+        scan_calls = []
+        sender_calls = {}
+
+        def fake_scan(root):
+            scan_calls.append(root)
+            return scanned
+
+        class FakeSender:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def send(self, host, port, paths, **kwargs):
+                sender_calls["paths"] = paths
+                sender_calls.update(kwargs)
+                return SimpleNamespace(
+                    transfer_id=str(uuid.uuid4()), completed_file_ids=()
+                )
+
+        with (
+            mock.patch("src.app.scan_folder", side_effect=fake_scan),
+            mock.patch("src.app.Sender", FakeSender),
+        ):
+            self.app._send_worker("peer", "127.0.0.1", 1, None, folder_root=str(folder))
+
+        self.assertEqual(scan_calls, [str(folder)])
+        self.assertIs(sender_calls["folder"], scanned)
+        self.assertIsNone(sender_calls["paths"])
+
+    # Stage 5: folder preview
+
+    def _preview_root(self, name="project"):
+        folder = Path(self._tmp.name) / name
+        folder.mkdir()
+        return folder
+
+    def test_preview_folder_reports_counts_size_and_header(self):
+        self.app.start()
+        folder = self._preview_root()
+        (folder / "a.txt").write_bytes(b"abc")
+        (folder / "sub").mkdir()
+        (folder / "sub" / "b.txt").write_bytes(b"12345")
+        (folder / "empty").mkdir()
+        try:
+            os.symlink(folder / "a.txt", folder / "link.txt")
+            expected_links = 1
+        except (OSError, NotImplementedError):
+            expected_links = 0
+
+        preview = self.app.preview_folder(str(folder))
+
+        self.assertEqual(preview["root_name"], "project")
+        self.assertEqual(preview["file_count"], 2)
+        self.assertEqual(preview["directory_count"], 1)
+        self.assertEqual(preview["total_size"], 8)
+        self.assertEqual(preview["skipped_symlinks"], expected_links)
+        self.assertEqual(preview["limit_bytes"], MAX_HEADER)
+        self.assertGreater(preview["header_bytes"], 0)
+        self.assertLessEqual(preview["header_bytes"], preview["limit_bytes"])
+
+    def test_preview_folder_header_matches_sender_offer(self):
+        self.app.start()
+        folder = self._preview_root()
+        (folder / "a.txt").write_bytes(b"hello")
+        (folder / "sub").mkdir()
+        (folder / "sub" / "b.bin").write_bytes(b"world!")
+        (folder / "empty").mkdir()
+
+        preview = self.app.preview_folder(str(folder))
+
+        scan = scan_folder(folder)
+        prepared = sender.prepare_files([entry.path for entry in scan.files])
+        files = [
+            replace(outgoing, relative_path=entry.relative_path)
+            for outgoing, entry in zip(prepared, scan.files)
+        ]
+        header = sender.Sender(None)._offer_header(
+            str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4()), files, scan
+        )
+        self.assertEqual(preview["header_bytes"], header_size(header))
+
+    def test_preview_folder_not_running(self):
+        folder = self._preview_root()
+        with self.assertRaises(NotRunningError):
+            self.app.preview_folder(str(folder))
+
+    def test_preview_folder_rejects_missing_root(self):
+        self.app.start()
+        with self.assertRaises(ApplicationError):
+            self.app.preview_folder(str(Path(self._tmp.name) / "missing"))
+
+    def test_preview_folder_rejects_file_root(self):
+        self.app.start()
+        path = Path(self._tmp.name) / "file.txt"
+        path.write_bytes(b"x")
+        with self.assertRaises(ApplicationError):
+            self.app.preview_folder(str(path))
+
+    def test_preview_folder_rejects_symlink_root(self):
+        self.app.start()
+        real = Path(self._tmp.name) / "real"
+        real.mkdir()
+        link = Path(self._tmp.name) / "link"
+        try:
+            os.symlink(real, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink not permitted")
+        with self.assertRaises(ApplicationError):
+            self.app.preview_folder(str(link))
+
+    def test_get_transfer_status_includes_relative_path(self):
+        self.app.start()
+        receiver_id = self._device_id()
+        events = self._events()
+        entry = file_entry("hello.txt", b"data")
+        entry["relative_path"] = "album/hello.txt"
+        offer = make_offer(str(uuid.uuid4()), str(uuid.uuid4()), receiver_id, [entry])
+        results = {}
+        client = threading.Thread(
+            target=self._client_send_offer,
+            args=(self.port, offer, results),
+            daemon=True,
+        )
+        client.start()
+        self.assertTrue(
+            wait_until(lambda: any(e.kind == "offer_received" for e in events))
+        )
+        files = self.app.get_transfer_status()["pending_offer"]["files"]
+        self.assertEqual(files, ["album/hello.txt"])
+        self.assertTrue(self.app.reject_transfer())
+        client.join(5)
 
     def test_outgoing_success(self):
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1056,6 +1402,11 @@ class ApplicationTestCase(unittest.TestCase):
                 )
             )
         )
+        finished = next(
+            e for e in events if e.kind == "transfer_finished" and e.data["error"]
+        )
+        self.assertIsNotNone(finished.data["status"])
+        self.assertIn("files", finished.data["status"])
         server_thread.join(5)
         self.assertIsInstance(self.app.get_devices(), list)
         self.assertTrue(wait_until(lambda: not self.app.is_busy()))
@@ -1536,13 +1887,39 @@ class AllowlistTests(unittest.TestCase):
             self.app.send_files(peer, [str(outside)])
         self.assertFalse(self.app.is_busy())
 
+    def test_blocks_folder_outside_allowed_dirs(self):
+        self.app.start()
+        peer = str(uuid.uuid4())
+        self.discovery.peers[peer] = {
+            "device_name": "peer",
+            "ip": "127.0.0.1",
+            "tcp_port": free_port(),
+            "online": True,
+            "last_seen": 0,
+        }
+        outside = self.root / "outside_dir"
+        outside.mkdir()
+        (outside / "x.txt").write_bytes(b"x")
+        with self.assertRaises(ApplicationError):
+            self.app.send_folder(peer, str(outside))
+        self.assertFalse(self.app.is_busy())
+
+    def test_preview_folder_blocks_outside_allowed_dirs(self):
+        self.app.start()
+        outside = self.root / "outside_dir"
+        outside.mkdir()
+        with self.assertRaises(ApplicationError):
+            self.app.preview_folder(str(outside))
+
     def test_allows_file_inside_allowed_dirs(self):
         from src.app import _is_within_any
 
         inside = self.allowed / "ok.txt"
         inside.write_bytes(b"x")
         self.assertTrue(_is_within_any(str(inside), [str(self.allowed)]))
-        self.assertFalse(_is_within_any(str(self.root / "nope.txt"), [str(self.allowed)]))
+        self.assertFalse(
+            _is_within_any(str(self.root / "nope.txt"), [str(self.allowed)])
+        )
 
 
 if __name__ == "__main__":
