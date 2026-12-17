@@ -137,6 +137,31 @@ Ini membalik item 2 yang menyebut "CLI by default, TUI when `--tui` is passed". 
 
 Risiko untuk dikonfirmasi sebelum implementasi: TUI saat ini hang di Fedora dengan satu core penuh (sudah dinyatakan out of scope). Dengan TUI sebagai default, setiap launch di Fedora akan kena hang kecuali `--cli` dipakai. Ini masalah TUI/kolaborator, tapi perubahan default mengubah siapa yang terdampak.
 
+### E. Logging untuk troubleshooting
+
+Tidak ada logging di `src/` saat ini. Tambahkan logging dasar dengan output file `.log` yang diberi timestamp di folder temp sistem.
+
+Keputusan desain:
+- Modul baru `src/logging_config.py` dengan satu fungsi `setup_logging()`.
+- Lokasi: `tempfile.gettempdir()` + nama file `directp2p-YYYYMMDD-HHMMSS.log`. Timestamp diambil saat proses start, bukan tiap baris.
+- Format baris: `YYYY-MM-DD HH:MM:SS LEVEL logger: pesan`. Level default `INFO`.
+- `logging.basicConfig` dengan `FileHandler` ke file tersebut. Jangan log ke console agar tidak mengganggu TUI.
+- Dipanggil sekali di `src/main.py:main()` sebelum `create_application()`. Rekomendasi: di `main()`, bukan di `create_application()`, agar tidak aktif saat dipakai sebagai library.
+- Yang dicatat minimal:
+  - startup: versi Python, platform, mode (`cli`/`tui`), path env yang dipilih (`directp2p` / `.venv`).
+  - kegagalan startup: `PortUnavailable`, import error, env tidak ditemukan.
+  - shutdown: normal atau error.
+- Tidak menambah dependency. `logging` dan `tempfile` adalah stdlib.
+- File log tidak masuk git (berada di temp folder, bukan repo).
+- Tidak perlu rotasi untuk MVP. Jika diperlukan, gunakan `RotatingFileHandler` dengan `maxBytes=5_000_000, backupCount=3`.
+- `docs/run.md`: tambah bagian "Log" yang menyebut pola nama file dan cara mencarinya di Windows (`%TEMP%`), Linux/WSL (`/tmp`), dan Fedora (`/tmp`).
+
+Definition of done item ini:
+- `src/logging_config.py` ada dengan `setup_logging()`.
+- `src/main.py` memanggil `setup_logging()` saat start.
+- File `directp2p-*.log` muncul di temp folder setelah launch, berisi baris timestamp-level.
+- Tidak ada perubahan ke file privat atau artifact build.
+
 ## Definition of done
 
 - `setup.*` idempoten, dua jalur (conda / venv), mencetak `Env is ready`, tidak menjalankan aplikasi.
@@ -144,6 +169,7 @@ Risiko untuk dikonfirmasi sebelum implementasi: TUI saat ini hang di Fedora deng
 - `docs/build.md` direname menjadi `docs/run.md`; semua referensi diperbarui; isi mencakup flag dan dua jalur setup.
 - Keputusan distribusi (A/B) dicatat di plan ini setelah user memilih; belum ada implementasi.
 - Entry point memakai TUI sebagai default dan `--cli` sebagai opsi, dengan test dispatch di `tests/test_main.py`.
+- Logging aktif: file `directp2p-*.log` dengan timestamp muncul di temp folder setelah launch, didokumentasikan di `docs/run.md`.
 - Test tetap lulus di Windows dan Fedora. WSL tidak diuji.
 
 ## Constraints
