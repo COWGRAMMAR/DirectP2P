@@ -1,10 +1,10 @@
 ## 📚 Dokumentasi
 
-Mode menjalankan aplikasi: `python -m src.main` untuk CLI interaktif (default), dan `python -m src.main --tui` untuk antarmuka terminal penuh. File masuk disimpan ke `~/Downloads/DirectP2P/<tanggal_jam>/` dan folder tujuan bisa diganti dengan perintah `dest`.
+Mode menjalankan aplikasi: `python -m src.main` untuk TUI (default), dan `python -m src.main --cli` untuk CLI interaktif. File masuk disimpan ke `~/Downloads/DirectP2P/<tanggal_jam>/` dan folder tujuan bisa diganti dengan perintah `dest`.
 
 | Dokumen | Tujuan |
 | ---------- | --------- |
-| [build.md](build.md) | Penyiapan lingkungan (conda dan venv) |
+| [run.md](run.md) | Penyiapan lingkungan, launcher, dan build |
 | [protocol-contract.md](protocol-contract.md) | Kontrak framing dan pesan TCP |
 | [directp2p-mvp-v4.md](directp2p-mvp-v4.md) | Spesifikasi MVP yang disepakati |
 | [transfer-engine-api.md](transfer-engine-api.md) | Referensi API mesin transfer |
