@@ -17,11 +17,11 @@ No project files may be modified until clearance is given. Plan file ini saja ya
 - `setup.ps1`: dua cabang (conda / venv). `conda env create` gagal jika env sudah ada. Tidak ada pesan akhir, tidak idempoten.
 - `setup.sh`: sama seperti `setup.ps1`, tapi POSIX sh. Perlu `chmod +x` (huruf kecil) sebelum dijalankan. `. setup.sh` gagal di fish.
 - `launch.ps1` / `launch.sh`: hanya baca `.env-active` dan jalankan `python -m src.main`. Tidak ada `--help`, tidak ada `--tui`, tidak ada auto-setup. Jika `.env-active` tidak ada, error "Run setup first".
-- `launch.bat` / `setup.bat`: pembungkus cmd tipis yang memanggil `powershell -ExecutionPolicy Bypass -File launch.ps1 %*` dan `setup.ps1 %*`. Satu sumber logika untuk Windows, sesuai refinement 2.
+- File `.bat` tidak dipakai. Windows memakai `setup.ps1`, `launch.ps1`, dan `build.ps1` langsung. Tidak ada pembungkus cmd.
 - `src/main.py:43-46`: TUI hanya jalan jika `--tui` ada di argv. Default CLI. Akan diubah ke TUI default dengan `--cli` (item 5).
 
 ### Distribution
-- `build.bat` menghasilkan `dist/DirectP2P.exe` dengan PyInstaller `--onefile`. File lokal berukuran 10.671.579 byte (~10,2 MB), dibangun 30 Nov 2026.
+- `build.ps1` menghasilkan `dist/DirectP2P.exe` dengan PyInstaller `--onefile`. File lokal berukuran 10.671.579 byte (~10,2 MB), dibangun 30 Nov 2026.
 - `dist/`, `build/`, dan `*.spec` sudah diabaikan git.
 - README.md:14 masih merujuk `docs/build.md`. `docs/README.md:7` juga merujuk `build.md`.
 
@@ -58,13 +58,13 @@ Perilaku akhir:
 
 Perilaku akhir:
 
-- `./launch.sh --help` (dan `.\launch.ps1 --help`, `launch.bat --help`) mencetak daftar flag dan contoh, lalu exit 0. Tidak menjalankan setup, tidak menjalankan aplikasi.
+- `./launch.sh --help` dan `.\launch.ps1 --help` mencetak daftar flag dan contoh, lalu exit 0. Tidak menjalankan setup, tidak menjalankan aplikasi.
 - Flag yang didukung, urutan bebas:
   - `--cli`: teruskan ke `python -m src.main --cli`. Tanpa flag ini, TUI yang jalan (lihat item 5).
   - `--tui`: diterima sebagai alias no-op untuk jalur default, agar perintah lama tidak rusak. Tidak ditampilkan di help.
   - `--no-setup`: lewati pemanggilan setup, langsung luncurkan aplikasi. Berguna jika environment sudah siap.
   - Flag tidak dikenal: cetak help ke stderr, exit 1.
-- Default (tanpa flag): panggil setup yang sesuai dulu (`setup.sh`, `setup.ps1`, atau `setup.bat`), lalu luncurkan aplikasi. Karena setup idempoten, ini aman tiap kali launch.
+- Default (tanpa flag): panggil setup yang sesuai dulu (`setup.sh` atau `setup.ps1`), lalu luncurkan aplikasi. Karena setup idempoten, ini aman tiap kali launch.
 - Setelah setup selesai, launcher membaca `.env-active` dan memilih interpreter:
   - `conda`: `conda run -n directp2p python -m src.main [flag]`.
   - `venv`: `.venv/Scripts/python.exe -m src.main [flag]` atau `.venv/bin/python -m src.main [flag]`.
@@ -92,7 +92,7 @@ Perilaku akhir:
 Dua opsi yang diajukan:
 
 **Opsi A: `.exe` bundled untuk GitHub Releases**
-- `build.bat` sudah menghasilkan PyInstaller `--onefile` ~10,2 MB. Ini sudah menggabungkan interpreter Python dan seluruh library ke satu file.
+- `build.ps1` sudah menghasilkan PyInstaller `--onefile` ~10,2 MB. Ini sudah menggabungkan interpreter Python dan seluruh library ke satu file.
 - Kelebihan: pengguna Windows tidak butuh Python/conda/uv. Tinggal download dan jalankan. Cocok untuk Releases.
 - Kekurangan: perlu build ulang tiap rilis; hanya Windows (butuh mesin Windows untuk build); PyInstaller sering memicu false positive antivirus; ukuran ~10 MB per rilis.
 - Yang perlu diputuskan: apakah CI akan membangun exe otomatis saat tag/release dibuat, atau build manual lokal lalu upload.
