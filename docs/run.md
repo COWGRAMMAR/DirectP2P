@@ -92,7 +92,9 @@ Prefix harus menunjukkan `directp2p` atau `.venv`. Path sistem berarti environme
 
 ## Menjalankan aplikasi
 
-Gunakan launcher sesuai shell. Setiap launcher membaca `.env-active` dan mengaktifkan environment yang tercatat.
+Launcher menjalankan setup secara otomatis sebelum aplikasi. Setelah setup selesai, pesan `Env is ready. Run ./launch.* to start.` muncul.
+
+TUI adalah mode default. Gunakan `--cli` untuk CLI interaktif. `--tui` tetap diterima sebagai alias untuk mode default.
 
 | Platform | Perintah |
 |----------|----------|
@@ -100,10 +102,32 @@ Gunakan launcher sesuai shell. Setiap launcher membaca `.env-active` dan mengakt
 | Windows cmd | `launch.bat` |
 | Linux, WSL, macOS | `./launch.sh` |
 
+Flag yang didukung:
+
+| Flag | Fungsi |
+|------|--------|
+| `--help` | Tampilkan bantuan lalu keluar |
+| `--cli` | Jalankan CLI, bukan TUI |
+| `--tui` | Alias untuk TUI default |
+| `--no-setup` | Lewati setup, langsung jalankan aplikasi |
+
+Contoh:
+
+```powershell
+.\launch.ps1 --help
+.\launch.ps1 --cli
+.\launch.ps1 --cli --no-setup
+```
+```bash
+./launch.sh --cli
+./launch.sh --cli --no-setup
+```
+
 Aplikasi juga bisa dijalankan langsung dari environment aktif:
 
 ```bash
-python -m src.main
+python -m src.main          # TUI
+python -m src.main --cli    # CLI
 ```
 
 Proses berhenti ketika pengguna menekan Ctrl+C atau mengetik `quit`.
@@ -139,6 +163,17 @@ python -m unittest discover -s tests -v
 
 Workflow di `.github/workflows/tests.yml` menjalankan perintah yang sama pada Ubuntu dan Windows untuk push dan pull request ke `nisko/dev` serta `main`. Workflow memasang uv dan dependensi terlebih dahulu. Tidak ada tahap deploy otomatis.
 
+## Log
+
+Setiap kali aplikasi dimulai, file log dibuat di folder temp sistem dengan nama `directp2p-YYYYMMDD-HHMMSS.log`. Log hanya ditulis ke file, tidak ke layar, agar tidak mengganggu TUI.
+
+| Sistem | Lokasi |
+|--------|--------|
+| Windows | `%TEMP%` |
+| Linux, WSL, Fedora | `/tmp` |
+
+Log mencatat versi Python, platform, mode (`cli` atau `tui`), environment yang dipilih, kegagalan startup, dan alasan shutdown.
+
 ## Pemecahan masalah
 
 PowerShell menolak aktivasi skrip: jalankan `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` sekali pada terminal tersebut.
@@ -149,4 +184,4 @@ Prefix menunjukkan path sistem: aktifkan environment `directp2p` atau `.venv` se
 
 Discovery tidak menemukan peer: periksa subnet IPv4 kedua perangkat, aturan firewall untuk UDP 38470 dan TCP 38471, serta pengaturan AP isolation.
 
-Launcher mengeluarkan pesan `Run setup first`: jalankan `setup.ps1`, `setup.bat`, atau `setup.sh` sekali untuk membuat `.env-active`.
+Launcher mengeluarkan pesan `Environment marker missing`: jalankan `setup.ps1`, `setup.bat`, atau `setup.sh` sekali untuk membuat `.env-active`, atau hapus `--no-setup` agar setup berjalan otomatis.

@@ -1,3 +1,4 @@
+import logging
 import os
 import sys
 from pathlib import Path
@@ -7,9 +8,9 @@ from src.cli import run_cli
 from src.network.listener import PortUnavailable, TCP_PORT
 
 USAGE = (
-    "usage: python -m src.main [--tui]\n"
+    "usage: python -m src.main [--cli]\n"
     "\n"
-    "Without --tui the interactive CLI starts. Use --tui for the terminal UI.\n"
+    "The terminal UI starts by default. Use --cli for the interactive CLI.\n"
     "Received files go to ~/Downloads/DirectP2P by default. Change it with\n"
     "the 'dest' command or the DIRECTP2P_RECEIVE_DIR environment variable."
 )
@@ -29,7 +30,9 @@ def default_allowed_dirs():
     return [part for part in override.split(os.pathsep) if part]
 
 
-def create_application(db_path=None, *, receive_dir=None, tcp_port=TCP_PORT, discovery=None):
+def create_application(
+    db_path=None, *, receive_dir=None, tcp_port=TCP_PORT, discovery=None
+):
     return Application(
         db_path or default_db_path(),
         receive_dir=receive_dir,
@@ -44,6 +47,10 @@ def main(argv=None):
     if "--help" in argv or "-h" in argv:
         print(USAGE)
         return 0
+    from src.logging_config import setup_logging
+
+    setup_logging()
+    logging.getLogger("directp2p").info("mode=%s", "cli" if "--cli" in argv else "tui")
     app = create_application()
     try:
         app.start()
@@ -51,12 +58,12 @@ def main(argv=None):
         print(exc)
         return 1
     try:
-        if "--tui" in argv:
+        if "--cli" in argv:
+            run_cli(app)
+        else:
             from src.tui.app import run_tui
 
             run_tui(app)
-        else:
-            run_cli(app)
     finally:
         app.shutdown()
     return 0

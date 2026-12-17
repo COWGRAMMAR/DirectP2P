@@ -11,7 +11,7 @@
 [![license-MIT](https://img.shields.io/badge/license-MIT-green?style=for-the-badge)](LICENSE)
 [![made%20in-Indonesia](https://img.shields.io/badge/made%20in-Indonesia-red?style=for-the-badge)](https://github.com/COWGRAMMAR/DirectP2P)
 
-[![build-exe](https://img.shields.io/badge/build-exe-blue?style=flat-square)](docs/build.md)
+[![build-exe](https://img.shields.io/badge/build-exe-blue?style=flat-square)](docs/run.md)
 [![PRs-welcome](https://img.shields.io/badge/PRs-welcome-brightgreen?style=flat-square)](CONTRIBUTING.md)
 
 </div>
