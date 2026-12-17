@@ -8,8 +8,10 @@ from src.app import ApplicationError
 
 HELP = (
     "commands: devices | dest [path|--pick] | "
-    "send <peer-index> <path> [path...] | "
-    "send <peer-index> --pick | accept | reject | "
+    "send <peer-index> <path|folder> [path...] | "
+    "send <peer-index> --pick | send <peer-index> --pick-folder | "
+    "sendfolder <peer-index> [path|--pick] | "
+    "accept | reject | "
     "conflict <overwrite|rename|skip> | cancel | pause | retry | skip | "
     "resume <transfer-id> [file-id] | pending | status | history [n] | "
     "help | quit"
@@ -91,7 +93,10 @@ def _cmd_devices(app, write):
 
 def _cmd_send(app, args, write):
     if len(args) < 2:
-        write("usage: send <peer-index> <path> [path...] | send <peer-index> --pick")
+        write(
+            "usage: send <peer-index> <path|folder> [path...] | "
+            "send <peer-index> --pick | send <peer-index> --pick-folder"
+        )
         return
     try:
         index = int(args[0])
@@ -115,8 +120,58 @@ def _cmd_send(app, args, write):
         if not paths:
             write("no files selected")
             return
-    app.send_files(device["device_id"], paths)
+    elif paths == ["--pick-folder"]:
+        try:
+            from src.picker import pick_directory
+
+            selected = pick_directory("Select folder to send")
+        except Exception as exc:
+            write("folder picker unavailable: {}".format(exc))
+            return
+        if not selected:
+            write("no folder selected")
+            return
+        paths = [selected]
+    folders = [path for path in paths if os.path.isdir(path)]
+    if folders:
+        if len(paths) > 1:
+            write("send accepts either files or one folder, not both")
+            return
+        app.send_folder(device["device_id"], folders[0])
+        write("sending folder {} to {}".format(folders[0], device.get("device_name")))
+        return
+    app.send_paths(device["device_id"], paths)
     write("sending {} file(s) to {}".format(len(paths), device.get("device_name")))
+
+
+def _cmd_sendfolder(app, args, write):
+    try:
+        index = int(args[0])
+    except (IndexError, ValueError):
+        write("usage: sendfolder <peer-index> [path|--pick]")
+        return
+    devices = app.get_devices()
+    if index < 1 or index > len(devices):
+        write("no peer at index {}".format(index))
+        return
+    device = devices[index - 1]
+    arg = args[1] if len(args) > 1 else "--pick"
+    if arg == "--pick":
+        try:
+            from src.picker import pick_directory
+
+            selected = pick_directory(title="Select source folder")
+        except Exception as exc:
+            write("folder picker unavailable: {}".format(exc))
+            return
+        if not selected:
+            write("no folder selected")
+            return
+        folder = selected
+    else:
+        folder = arg
+    app.send_paths(device["device_id"], [folder])
+    write("sending folder {} to {}".format(folder, device.get("device_name")))
 
 
 def _cmd_dest(app, args, write):
@@ -238,6 +293,8 @@ def run_cli(app, *, stdin=sys.stdin, stdout=sys.stdout):
                 _cmd_dest(app, args, write)
             elif command == "send":
                 _cmd_send(app, args, write)
+            elif command == "sendfolder":
+                _cmd_sendfolder(app, args, write)
             elif command == "accept":
                 write("accepted" if app.accept_transfer() else "no pending offer")
             elif command == "reject":
@@ -259,9 +316,7 @@ def run_cli(app, *, stdin=sys.stdin, stdout=sys.stdout):
                 )
             elif command == "pause":
                 write(
-                    "pausing"
-                    if app.pause_transfer()
-                    else "no active incoming transfer"
+                    "pausing" if app.pause_transfer() else "no active incoming transfer"
                 )
             elif command == "retry":
                 write("retry requested" if app.retry_file() else "no failed file")

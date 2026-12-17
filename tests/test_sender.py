@@ -9,7 +9,12 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
-from src.file_integrity import CHUNK_SIZE, ChunkReadError, FileIntegrityError
+from src.file_integrity import (
+    CHUNK_SIZE,
+    ChunkReadError,
+    FileIntegrityError,
+    SourceNotFoundError,
+)
 from src.network.listener import TcpListener
 from src.network.protocol import (
     PROTOCOL_VERSION,
@@ -23,10 +28,12 @@ from src.storage import (
     TransferRecord,
     open_storage,
 )
+from src.transfer.folder_scan import scan_folder
 from src.transfer.part_file import PartFileWriter
 from src.transfer.receiver import Receiver
 from src.transfer.sender import (
     OfferRejected,
+    OfferTooLargeError,
     Sender,
     SenderCancelled,
     SenderProtocolViolation,
@@ -823,9 +830,7 @@ class LifecycleTests(SenderTestBase):
                 session = None
                 while time.time() < deadline:
                     record = probe.get_transfer_file(header["file_id"])
-                    session = probe.get_transfer_session(
-                        header["transfer_id"]
-                    ).transfer
+                    session = probe.get_transfer_session(header["transfer_id"]).transfer
                     if (
                         record.file_state == FileState.Failed
                         and session.session_state == SessionState.Failed
@@ -1271,6 +1276,158 @@ class ResumeTests(SenderTestBase):
         self.assertEqual(self.session_state(transfer_id), SessionState.Interrupted)
 
 
+class FolderSendTests(SenderTestBase):
+    def make_folder(self):
+        folder = self.dir / "project"
+        folder.mkdir()
+        return folder
+
+    def transfer_count(self):
+        return self.storage._query_one("SELECT COUNT(*) AS n FROM transfers")["n"]
+
+    def test_folder_offer_contains_metadata(self):
+        folder = self.make_folder()
+        (folder / "README.md").write_bytes(b"readme")
+        (folder / "assets").mkdir()
+        (folder / "assets" / "logo.png").write_bytes(b"logo")
+        (folder / "empty").mkdir()
+        scan = scan_folder(folder)
+
+        _result, peer = self.run_send([], send_kwargs={"folder": scan})
+        offer = peer.log[0][0]
+
+        self.assertEqual(offer["root_name"], "project")
+        self.assertEqual(offer["directories"], ["empty"])
+        self.assertEqual(
+            [entry["relative_path"] for entry in offer["files"]],
+            ["README.md", "assets/logo.png"],
+        )
+        self.assertEqual(
+            [entry["name"] for entry in offer["files"]], ["README.md", "logo.png"]
+        )
+
+    def test_empty_folder_offer_has_root_and_directories(self):
+        folder = self.make_folder()
+        (folder / "empty").mkdir()
+        scan = scan_folder(folder)
+
+        _result, peer = self.run_send([], send_kwargs={"folder": scan})
+        offer = peer.log[0][0]
+
+        self.assertEqual(offer["root_name"], "project")
+        self.assertEqual(offer["directories"], ["empty"])
+        self.assertEqual(offer["files"], [])
+
+    def test_plain_offer_has_no_folder_keys(self):
+        first = self.write_file("one.txt", b"one")
+        second = self.write_file("two.txt", b"two")
+
+        _result, peer = self.run_send([first, second])
+        offer = peer.log[0][0]
+
+        self.assertNotIn("root_name", offer)
+        self.assertNotIn("directories", offer)
+        self.assertTrue(all("relative_path" not in f for f in offer["files"]))
+
+    def test_offer_too_large_fails_before_session(self):
+        folder = self.make_folder()
+        (folder / "empty").mkdir()
+        for index in range(250):
+            (folder / "file-{:03d}.txt".format(index)).write_bytes(b"")
+        scan = scan_folder(folder)
+        before = self.transfer_count()
+
+        def refuse(address, timeout):
+            raise AssertionError("connect must not run")
+
+        with self.assertRaises(OfferTooLargeError) as caught:
+            self.sender(connect=refuse).send(
+                "127.0.0.1", 1, [], receiver_device_id=PEER_ID, folder=scan
+            )
+        error = caught.exception
+        self.assertEqual(error.limit_bytes, 32 * 1024)
+        self.assertGreater(error.actual_bytes, error.limit_bytes)
+        self.assertEqual(error.file_count, 250)
+        self.assertEqual(error.directory_count, 1)
+        self.assertEqual(self.transfer_count(), before)
+
+    def test_folder_send_order_matches_offer_and_skips_directories(self):
+        folder = self.make_folder()
+        (folder / "b").mkdir()
+        (folder / "a.txt").write_bytes(b"a")
+        (folder / "b" / "c.txt").write_bytes(b"c")
+        scan = scan_folder(folder)
+
+        result, peer = self.run_send([], send_kwargs={"folder": scan})
+        offer = peer.log[0][0]
+        offered_ids = [entry["file_id"] for entry in offer["files"]]
+        self.assertEqual(len(set(offered_ids)), len(offered_ids))
+        chunk_ids = [
+            header["file_id"] for header, _ in peer.log if header["type"] == "CHUNK"
+        ]
+        self.assertEqual(chunk_ids, offered_ids)
+        self.assertEqual(
+            [
+                record.file_id
+                for record in self.storage.get_files_by_transfer(result.transfer_id)
+            ],
+            offered_ids,
+        )
+
+    def test_folder_one_file_failure_keeps_other_records(self):
+        folder = self.make_folder()
+        (folder / "first.txt").write_bytes(b"1")
+        (folder / "second.txt").write_bytes(b"2")
+        scan = scan_folder(folder)
+        completes = []
+
+        def on_complete(header, conn, log):
+            completes.append(header["file_id"])
+            if len(completes) == 1:
+                send_file_failed(conn, header["transfer_id"], header["file_id"])
+                send_skip(conn, header["transfer_id"], header["file_id"])
+                return True
+            return ack_complete(header, conn, log)
+
+        result, _peer = self.run_send(
+            [],
+            send_kwargs={"folder": scan},
+            make_peer=lambda conn: ScriptedPeer(conn, on_complete=on_complete),
+        )
+        records = self.storage.get_files_by_transfer(result.transfer_id)
+        self.assertEqual(records[0].file_state, FileState.Skipped)
+        self.assertEqual(records[1].file_state, FileState.Completed)
+
+    def test_folder_file_deleted_after_scan_fails_before_session(self):
+        folder = self.make_folder()
+        path = folder / "gone.txt"
+        path.write_bytes(b"x")
+        scan = scan_folder(folder)
+        path.unlink()
+        before = self.transfer_count()
+
+        with self.assertRaises(SourceNotFoundError):
+            self.sender().send(
+                "127.0.0.1", 1, [], receiver_device_id=PEER_ID, folder=scan
+            )
+        self.assertEqual(self.transfer_count(), before)
+
+    def test_folder_file_changed_after_scan_fails_session(self):
+        folder = self.make_folder()
+        path = folder / "change.txt"
+        path.write_bytes(b"original")
+        scan = scan_folder(folder)
+        stale = prepare_files([entry.path for entry in scan.files])
+        path.write_bytes(b"changed content")
+
+        with mock.patch("src.transfer.sender.prepare_files", return_value=stale):
+            with self.assertRaises(FileIntegrityError):
+                self.run_send([], send_kwargs={"folder": scan})
+        self.assertEqual(
+            self.session_state(self.last_transfer_id()), SessionState.Failed
+        )
+
+
 class IntegrationTests(SenderTestBase):
     def test_sender_to_real_receiver_over_tcp(self):
         recv_db = self.dir / "recv.sqlite"
@@ -1396,10 +1553,7 @@ class IntegrationTests(SenderTestBase):
         self.assertEqual(detail.transfer.session_state, SessionState.Interrupted)
         self.assertEqual(detail.files[0].file_state, FileState.Interrupted)
         self.assertEqual(detail.files[0].offset_bytes, len(data))
-        part = (
-            Path(detail.transfer.session_dir)
-            / (detail.files[0].file_id + ".part")
-        )
+        part = Path(detail.transfer.session_dir) / (detail.files[0].file_id + ".part")
         self.assertEqual(part.read_bytes(), data)
 
 

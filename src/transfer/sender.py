@@ -1,7 +1,7 @@
 import socket
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from src.file_integrity import (
@@ -13,9 +13,11 @@ from src.file_integrity import (
     validate_source,
 )
 from src.network.protocol import (
+    MAX_HEADER,
     PROTOCOL_VERSION,
     RESUME_TIMEOUT,
     ProtocolError,
+    header_size,
     recv_message,
     send_message,
 )
@@ -60,6 +62,19 @@ class SenderCancelled(SenderError):
         self.transfer_id = transfer_id
 
 
+class OfferTooLargeError(SenderError):
+    def __init__(self, actual_bytes, limit_bytes, file_count, directory_count):
+        super().__init__(
+            "offer header is {} bytes, limit is {} bytes ({} files, {} directories)".format(
+                actual_bytes, limit_bytes, file_count, directory_count
+            )
+        )
+        self.actual_bytes = actual_bytes
+        self.limit_bytes = limit_bytes
+        self.file_count = file_count
+        self.directory_count = directory_count
+
+
 @dataclass(frozen=True)
 class OutgoingFile:
     file_id: str
@@ -68,6 +83,7 @@ class OutgoingFile:
     size: int
     sha256: str
     mtime_ns: int
+    relative_path: str = None
 
 
 @dataclass(frozen=True)
@@ -141,11 +157,39 @@ class Sender:
         resume=None,
         receiver_device_name=None,
         on_session_started=None,
+        folder=None,
     ):
         if resume is None:
-            files = prepare_files(paths)
+            if folder is None:
+                files = prepare_files(paths)
+            else:
+                # An empty folder still produces a valid OFFER from root_name and directories.
+                scanned = (
+                    prepare_files([entry.path for entry in folder.files])
+                    if folder.files
+                    else []
+                )
+                files = [
+                    replace(outgoing, relative_path=entry.relative_path)
+                    for outgoing, entry in zip(scanned, folder.files)
+                ]
             transfer_id = str(uuid.uuid4())
             sender_device_id = self._device_id or self._storage.get_device_id()
+            offer = self._offer_header(
+                transfer_id,
+                sender_device_id,
+                receiver_device_id,
+                files,
+                folder,
+            )
+            size = header_size(offer)
+            if size > MAX_HEADER:
+                raise OfferTooLargeError(
+                    size,
+                    MAX_HEADER,
+                    len(files),
+                    folder.directory_count if folder is not None else 0,
+                )
             self._create_session(
                 transfer_id,
                 sender_device_id,
@@ -159,6 +203,9 @@ class Sender:
             files = self._resume_files(resume)
             transfer_id = resume.transfer.transfer_id
             sender_device_id = resume.transfer.local_device_id
+            offer = self._offer_header(
+                transfer_id, sender_device_id, receiver_device_id, files
+            )
             if on_session_started is not None:
                 on_session_started(transfer_id)
             if not files:
@@ -176,12 +223,7 @@ class Sender:
                 self._mark_session_failed(transfer_id)
                 raise
 
-            send_message(
-                conn,
-                self._offer_header(
-                    transfer_id, sender_device_id, receiver_device_id, files
-                ),
-            )
+            send_message(conn, offer)
             conn.settimeout(OFFER_TIMEOUT)
             try:
                 response, _ = recv_message(conn)
@@ -230,8 +272,10 @@ class Sender:
             )
         return files
 
-    def _offer_header(self, transfer_id, sender_device_id, receiver_device_id, files):
-        return {
+    def _offer_header(
+        self, transfer_id, sender_device_id, receiver_device_id, files, folder=None
+    ):
+        header = {
             "type": "OFFER",
             "protocol_version": PROTOCOL_VERSION,
             "transfer_id": transfer_id,
@@ -247,6 +291,12 @@ class Sender:
                 for f in files
             ],
         }
+        if folder is not None:
+            header["root_name"] = folder.root_name
+            header["directories"] = list(folder.directories)
+            for entry, outgoing in zip(header["files"], files):
+                entry["relative_path"] = outgoing.relative_path
+        return header
 
     def _create_session(
         self,
