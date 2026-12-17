@@ -168,6 +168,55 @@ Prefix menunjukkan path sistem: aktifkan environment `directp2p` atau `.venv` se
 
 Discovery tidak menemukan peer: periksa subnet IPv4 kedua perangkat, aturan firewall untuk UDP 38470 dan TCP 38471, serta pengaturan AP isolation.
 
+### Port 38471 sudah dipakai
+
+Ketika peer klien terputus, proses DirectP2P lokal bisa tetap hidup. Listener TCP 38471 masih terbuka, sehingga peluncuran berikutnya menampilkan `port 38471 unavailable`. Klien yang terputus tidak memegang port di mesin Anda; yang memegang port adalah proses lokal yang belum berhenti.
+
+Cari proses pemilik port, pastikan proses itu DirectP2P, lalu hentikan.
+
+Windows PowerShell:
+
+```powershell
+Get-NetTCPConnection -LocalPort 38471 -State Listen | Select-Object LocalAddress,LocalPort,OwningProcess
+Get-Process -Id <PID> | Select-Object Id,ProcessName,Path,StartTime
+Stop-Process -Id <PID> -Force
+```
+
+Cara alternatif memakai `netstat`:
+
+```cmd
+netstat -ano | findstr :38471
+taskkill /PID <PID> /F
+```
+
+Linux, WSL, dan Fedora:
+
+```bash
+ss -lntp | grep ':38471'
+lsof -iTCP:38471 -sTCP:LISTEN -P -n
+kill -TERM <PID>
+```
+
+Jika proses tidak merespons `TERM`:
+
+```bash
+kill -KILL <PID>
+```
+
+Untuk port discovery UDP 38470, periksa dengan:
+
+```bash
+ss -lnup | grep ':38470'
+```
+
+```powershell
+Get-NetUDPEndpoint -LocalPort 38470 | Select-Object LocalAddress,LocalPort,OwningProcess
+```
+
+Hentikan proses hanya setelah `ProcessName`, `Path`, atau baris perintah menunjukkan `DirectP2P.exe` atau `python -m src.main`. Aplikasi lain yang memakai port harus ditutup lewat cara aplikasi itu sendiri.
+
+Cara terbaik tetap menghentikan aplikasi dengan Ctrl+C atau perintah `quit`, supaya listener dilepas sebelum proses keluar.
+
 Launcher mengeluarkan pesan `Environment marker missing`: jalankan `setup.ps1` atau `setup.sh` sekali, atau hapus `--no-setup` agar setup berjalan otomatis.
 
 Executable Windows gagal dibangun: pastikan `.\setup.ps1` sudah dijalankan sehingga conda env atau `.venv` memiliki PyInstaller.
