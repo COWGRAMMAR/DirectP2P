@@ -416,7 +416,7 @@ class SessionDirTests(ReceiverTestBase):
 
     def test_session_dir_collision_gets_suffix(self):
         ns = 1_700_000_000_000_000_000
-        stamp = datetime.fromtimestamp(ns / 1_000_000_000).strftime("%Y-%m-%d_%H-%M-%S")
+        stamp = datetime.fromtimestamp(ns / 1_000_000_000).strftime("%d-%m-%Y")
         (self.base_dir / stamp).mkdir(parents=True)
         receiver = self.receiver(now_ns=lambda: ns)
         self.assertEqual(receiver._next_session_dir().name, stamp + "-2")

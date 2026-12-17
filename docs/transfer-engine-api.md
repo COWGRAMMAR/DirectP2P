@@ -84,7 +84,7 @@ Application(
 - `tcp_port`: port listener TCP.
 - `discovery`: instance discovery yang diinject; default dibuat saat `start()`.
 - `now_ns`: callable pengembali waktu nanodetik.
-- Konstanta kelas: `APPROVAL_TIMEOUT = 15`, `POLL_INTERVAL = 1.0`.
+- Konstanta kelas: `APPROVAL_TIMEOUT = 300`, `POLL_INTERVAL = 1.0`.
 
 #### Lifecycle
 
@@ -135,7 +135,7 @@ def preview_folder(self, root) -> dict
 - Selain itu, termasuk campuran file dan folder, ditolak `ApplicationError`.
 - List kosong ditolak `ApplicationError`.
 
-`preview_folder(root)` memvalidasi root seperti `send_folder` (harus berjalan, direktori, bukan symlink, di dalam allowlist), menjalankan `scan_folder`, lalu mengembalikan dict berisi `root_name`, `file_count`, `directory_count`, `total_size`, `skipped_symlinks`, `header_bytes`, dan `limit_bytes`. `header_bytes` adalah ukuran OFFER yang diperkirakan untuk metadata tersebut, dan `limit_bytes` adalah `MAX_HEADER` (32768). Error: `NotRunningError`, `ApplicationError` (root tidak valid, di luar allowlist, atau gagal di-scan). Preview tidak memulai transfer dan tidak membuat sesi.
+`preview_folder(root)` memvalidasi root seperti `send_folder` (harus berjalan, direktori, bukan symlink, di dalam allowlist), menjalankan `scan_folder`, lalu mengembalikan dict berisi `root_name`, `file_count`, `directory_count`, `total_size`, `skipped_symlinks`, `header_bytes`, `limit_bytes`, dan `files` (daftar relative path file untuk preview TUI). `header_bytes` adalah ukuran OFFER yang diperkirakan untuk metadata tersebut, dan `limit_bytes` adalah `MAX_HEADER` (32768). Error: `NotRunningError`, `ApplicationError` (root tidak valid, di luar allowlist, atau gagal di-scan). Preview tidak memulai transfer dan tidak membuat sesi.
 
 ```python
 app.send_files(device["device_id"], ["C:/data/laporan.pdf"])
@@ -531,7 +531,7 @@ Aturan thread:
 
 | Hook | Dipanggil oleh | Signature | Aturan |
 |---|---|---|---|
-| `approve` | Receiver | `(offer: Offer) -> bool` | Exception dianggap menolak. Timeout ditentukan Application (`APPROVAL_TIMEOUT = 15`). |
+| `approve` | Receiver | `(offer: Offer) -> bool` | Exception dianggap menolak. Timeout ditentukan Application (`APPROVAL_TIMEOUT = 300`). |
 | `on_name_conflict` | Receiver | `(file: OfferFile, destination: Path) -> str` | `"rename"` (default), `"overwrite"`, atau `"skip"`. Nilai lain diperlakukan `"rename"`. |
 | `part_writer` | Receiver | `(path, size_bytes, file_id) -> PartFileWriter` | Exception membuat file `Failed`. |
 | `peer_name` | Receiver | `(sender_id: str) -> str | None` | Exception atau `None` jatuh ke `sender_id`. |
@@ -806,7 +806,7 @@ def on_event(event):
 app.subscribe_events(on_event)
 ```
 
-`accept_transfer()` mengembalikan `False` bila tidak ada offer pending. Offer kedaluwarsa setelah `APPROVAL_TIMEOUT = 15` detik dan dianggap ditolak.
+`accept_transfer()` mengembalikan `False` bila tidak ada offer pending. Offer kedaluwarsa setelah `APPROVAL_TIMEOUT = 300` detik dan dianggap ditolak.
 
 ### Resume setelah restart
 
