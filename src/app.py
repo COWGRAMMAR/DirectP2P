@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from src.default_paths import default_receive_dir
 from src.network.discovery import DiscoveryService
 from src.network.listener import PortUnavailable, TcpListener
 from src.network.protocol import (
@@ -140,7 +141,7 @@ class Application:
         override = os.environ.get("DIRECTP2P_RECEIVE_DIR")
         if override:
             return override
-        return str(Path.home() / "Downloads" / "DirectP2P")
+        return str(default_receive_dir())
 
     def start(self):
         with self._lock:
