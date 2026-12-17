@@ -63,14 +63,22 @@ if ! env_ok "$kind"; then
     fi
 fi
 
+if [ "$kind" -eq "conda" ]; then
+    eval "$(conda shell.posix hook)"
+    conda activate directp2p
+    if ! conda env list | grep -E '\*.*directp2p' >/dev/null 2>&1; then
+        echo "Conda env directp2p is not active" >&2
+        exit 1
+    fi
+fi
+
+set -- -m src.main
 if [ "$cli" -eq 1 ]; then
-    case "$kind" in
-        conda) exec conda run -n directp2p python -m src.main --cli ;;
-        venv) exec .venv/bin/python -m src.main --cli ;;
-    esac
+    set -- "$@" --cli
+fi
+
+if [ "$kind" -eq "conda" ]; then
+    exec python "$@"
 else
-    case "$kind" in
-        conda) exec conda run -n directp2p python -m src.main ;;
-        venv) exec .venv/bin/python -m src.main ;;
-    esac
+    exec .venv/bin/python "$@"
 fi

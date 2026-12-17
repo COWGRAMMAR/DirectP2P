@@ -83,7 +83,7 @@ chmod +x launch.sh
 ./launch.sh
 ```
 
-Launcher menjalankan setup otomatis sebelum aplikasi, lalu membaca `.env-active` untuk memilih interpreter. Flag:
+Launcher menjalankan setup otomatis sebelum aplikasi, lalu membaca `.env-active` untuk memilih interpreter. Untuk conda, launcher mengaktifkan `directp2p`, memastikan env aktif lewat `conda env list`, lalu menjalankan `python -m src.main` langsung. `conda run` tidak dipakai untuk meluncurkan aplikasi karena mengganggu TUI. Flag:
 
 | Flag | Fungsi |
 |------|--------|
