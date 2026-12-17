@@ -3,6 +3,7 @@ import socket
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 from src.network.discovery import DiscoveryService
 from src.network.listener import PortUnavailable, TcpListener
@@ -53,10 +54,11 @@ def _normalize_allowed_dirs(allowed_dirs):
 
 
 def _is_within_any(path, roots):
-    target = os.path.realpath(path)
+    target = os.path.normcase(os.path.realpath(path))
     for root in roots:
+        normalized = os.path.normcase(os.path.realpath(root))
         try:
-            if os.path.commonpath([target, root]) == root:
+            if os.path.commonpath([target, normalized]) == normalized:
                 return True
         except ValueError:
             continue
@@ -108,6 +110,30 @@ class Application:
         self._subscribers = []
         self._poller_peers = None
         self._poller_session = None
+
+    def set_receive_dir(self, path):
+        if not path:
+            raise ApplicationError("destination path is required")
+        resolved = Path(path).expanduser()
+        if not resolved.is_absolute():
+            resolved = Path.cwd() / resolved
+        try:
+            resolved.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ApplicationError(f"cannot create destination: {exc}") from exc
+        with self._lock:
+            self._receive_dir = resolved
+        return str(resolved)
+
+    def get_receive_dir(self):
+        with self._lock:
+            configured = self._receive_dir
+        if configured is not None:
+            return str(configured)
+        override = os.environ.get("DIRECTP2P_RECEIVE_DIR")
+        if override:
+            return override
+        return str(Path.home() / "Downloads" / "DirectP2P")
 
     def start(self):
         with self._lock:

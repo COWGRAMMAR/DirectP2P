@@ -1,9 +1,12 @@
 import os
 import shlex
+import time
 
+from datetime import datetime
+from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.widgets import (
     Button,
@@ -17,12 +20,36 @@ from textual.widgets import (
 )
 
 HELP = (
-    "commands: help | devices | send <path> [path...] | send --pick | "
+    "commands: help | devices | dest [path|--pick] | "
+    "send <path> [path...] | send --pick | "
     "accept | reject | conflict <overwrite|rename|skip> | cancel | pause | "
     "retry | skip | resume <transfer-id> [file-id] | pending | status | "
     "history [n] | back | quit"
 )
 
+STATE_STYLE = {
+    "Completed": "green",
+    "Failed": "red",
+    "Interrupted": "yellow",
+    "Paused": "yellow",
+    "Cancelled": "grey62",
+    "Rejected": "grey62",
+}
+
+def _format_size(size):
+    size = float(size or 0)
+    if size < 1024:
+        return "{:.0f} B".format(size)
+    for unit in ("KB", "MB", "GB"):
+        size /= 1024
+        if size < 1024 or unit == "GB":
+            return "{:.1f} {}".format(size, unit)
+
+
+def _format_date(ns):
+    if not ns:
+        return "-"
+    return datetime.fromtimestamp(ns / 1e9).strftime("%Y-%m-%d %H:%M")
 
 def _split_command(line):
     if os.name == "nt":
@@ -34,6 +61,15 @@ def _split_command(line):
             for token in parts
         ]
     return shlex.split(line)
+
+
+def _choose_destination(application):
+    from src.picker import pick_directory
+
+    selected = pick_directory()
+    if not selected:
+        return None
+    return application.set_receive_dir(selected)
 
 
 class OfferScreen(ModalScreen[bool]):
@@ -148,28 +184,93 @@ class SendScreen(ModalScreen[list]):
 
 
 class HistoryScreen(ModalScreen[None]):
-    BINDINGS = [Binding("escape", "close", "Close")]
+    BINDINGS = [
+        Binding("escape", "close", "Close"),
+        Binding("a", "filter_all", "All"),
+        Binding("s", "filter_sent", "Sent"),
+        Binding("r", "filter_received", "Received"),
+    ]
 
     def compose(self) -> ComposeResult:
         yield Vertical(
-            Label("Transfer history"),
-            DataTable(id="history"),
+            Label("Transfer history", id="history-title"),
+            DataTable(id="history", cursor_type="row"),
             Button("Close", id="close"),
         )
 
     def on_mount(self):
         table = self.query_one("#history", DataTable)
-        table.add_columns("Name", "Direction", "Status", "Size", "Peer")
-        for record in self._records:
+        table.add_columns("Date", "Name", "Direction", "Status", "Size", "Peer")
+        self._fill_table(None)
+
+    def _fill_table(self, direction):
+        table = self.query_one("#history", DataTable)
+        table.clear()
+        for index, record in enumerate(self._records):
+            if direction is not None and record.direction != direction:
+                continue
             table.add_row(
+                _format_date(record.transfer_time_ns),
                 record.name or record.transfer_id,
                 record.direction,
-                record.status,
-                str(record.size_bytes),
+                Text(record.status, style=STATE_STYLE.get(record.status, "")),
+                _format_size(record.size_bytes),
                 record.peer_device_name or "",
+                key=str(index),
             )
+        names = {None: "All", "outgoing": "Sent", "incoming": "Received"}
+        self.query_one("#history-title", Label).update(
+            "Transfer history - {}   (a: All  s: Sent  r: Received)".format(
+                names[direction]
+            )
+        )
 
     _records = []
+
+    def on_button_pressed(self, event):
+        self.dismiss(None)
+
+    def action_close(self):
+        self.dismiss(None)
+
+    def action_filter_all(self):
+        self._fill_table(None)
+
+    def action_filter_sent(self):
+        self._fill_table("outgoing")
+
+    def action_filter_received(self):
+        self._fill_table("incoming")
+
+    def on_data_table_row_selected(self, event):
+        event.stop()
+        record = self._records[int(event.row_key.value)]
+        self.app.push_screen(HistoryDetailScreen(record))
+
+class HistoryDetailScreen(ModalScreen[None]):
+    BINDINGS = [Binding("escape", "close", "Close")]
+
+    def __init__(self, record):
+        super().__init__()
+        self.record = record
+
+    def compose(self) -> ComposeResult:
+        r = self.record
+        lines = [
+            "Name:      {}".format(r.name or "-"),
+            "Type:      {}".format(r.extension or "-"),
+            "Size:      {} ({} bytes)".format(_format_size(r.size_bytes), r.size_bytes),
+            "Date:      {}".format(_format_date(r.transfer_time_ns)),
+            "Direction: {}".format(r.direction),
+            "Peer:      {}".format(r.peer_device_name or "-"),
+            "Status:    {}".format(r.status),
+            "Transfer:  {}".format(r.transfer_id),
+        ]
+        yield Vertical(
+            Label("Transfer detail"),
+            Static(Text("\n".join(lines))),
+            Button("Close", id="close"),
+        )
 
     def on_button_pressed(self, event):
         self.dismiss(None)
@@ -231,16 +332,42 @@ class DeviceListScreen(Screen):
     BINDINGS = [
         Binding("enter", "open_device", "Open"),
         Binding("r", "refresh", "Refresh"),
+        Binding("h", "history", "History"),
         Binding("q", "quit_app", "Quit"),
     ]
 
     def compose(self) -> ComposeResult:
         yield Header()
-        yield Vertical(
-            Static("Connected devices", id="devices-title"),
+
+        yield VerticalScroll(
+            Static("AVAILABLE DEVICES", classes="section-title"),
             DataTable(id="peers", cursor_type="row"),
-            Static("select a device and press Enter", id="devices-hint"),
+            Static(
+                "No devices found. Waiting for nearby devices...",
+                id="devices-hint",
+            ),
+
+            Static("TRANSFER ACTIVITY", classes="section-title"),
+            Container(
+                Static(
+                    "No active transfers\nYour transfers will appear here.",
+                    id="transfer-activity",
+                ),
+                id="transfer-container",
+            ),
+
+            Static("DESTINATION", classes="section-title"),
+            Horizontal(
+                Static(
+                    f"Destination: {self.app.application.get_receive_dir()}",
+                    id="destination",
+                    markup=False,
+                ),
+                Button("Change Folder", id="btn-dest"),
+                id="destination-container",
+            )
         )
+
         yield Footer()
 
     def on_mount(self):
@@ -265,7 +392,11 @@ class DeviceListScreen(Screen):
         self.query_one("#devices-hint", Static).update(
             "select a device and press Enter"
             if devices
-            else "waiting for devices on the LAN"
+            else "No devices found. Waiting for nearby devices..."
+        )
+        destination = self.app.application.get_receive_dir()
+        self.query_one("#destination", Static).update(
+            f"destination: {destination}"
         )
 
     def _selected_device(self):
@@ -286,6 +417,27 @@ class DeviceListScreen(Screen):
 
     def action_refresh(self):
         self._refresh()
+
+    def action_history(self):
+        screen = HistoryScreen()
+        screen._records = self.app.application.get_transfer_history()
+        self.app.push_screen(screen)
+
+    def on_button_pressed(self, event):
+        if event.button.id == "btn-dest":
+            self._pick_destination()
+
+    def _pick_destination(self):
+        try:
+            resolved = _choose_destination(self.app.application)
+        except Exception as exc:
+            self.app.notify(str(exc), severity="error")
+            return
+        if resolved is None:
+            return
+        self.query_one("#destination", Static).update(
+            "destination: {}".format(resolved)
+        )
 
     def action_quit_app(self):
         self.app.exit()
@@ -320,10 +472,11 @@ class MainScreen(Screen):
                 Button("Send", variant="primary", id="btn-send"),
                 Button("Accept", id="btn-accept"),
                 Button("Pause", id="btn-pause"),
+                Button("Folder", id="btn-folder"),
                 Button("Devices", id="btn-back"),
             ),
             Input(
-                placeholder="type a command, e.g. help | pause | resume <id>",
+                placeholder="type a command, e.g. help | dest --pick | pause",
                 id="command",
             ),
         )
@@ -385,6 +538,8 @@ class MainScreen(Screen):
             self.action_accept()
         elif button_id == "btn-pause":
             self.action_pause()
+        elif button_id == "btn-folder":
+            self._command_dest(["--pick"])
         elif button_id == "btn-back":
             self.action_back()
 
@@ -412,6 +567,8 @@ class MainScreen(Screen):
                 self._command_devices()
             elif command == "send":
                 self._command_send(args)
+            elif command == "dest":
+                self._command_dest(args)
             elif command == "accept":
                 self.write("accepted" if app.accept_transfer() else "no pending offer")
             elif command == "reject":
@@ -509,6 +666,28 @@ class MainScreen(Screen):
         except Exception as exc:
             self.write(str(exc))
 
+    def _command_dest(self, args):
+        app = self.app.application
+        if not args:
+            self.write("destination: {}".format(app.get_receive_dir()))
+            return
+        if args[0] == "--pick":
+            try:
+                resolved = _choose_destination(app)
+            except Exception as exc:
+                self.write("folder picker unavailable: {}".format(exc))
+                return
+            if resolved is None:
+                self.write("no folder selected")
+                return
+            self.write("destination: {}".format(resolved))
+            return
+        if len(args) != 1:
+            self.write("usage: dest [path|--pick]")
+            return
+        resolved = app.set_receive_dir(args[0])
+        self.write("destination: {}".format(resolved))
+
     def _command_pending(self):
         pending = self.app.application.get_transfer_status().get("pending_offer")
         if not pending:
@@ -529,6 +708,9 @@ class MainScreen(Screen):
         self.write("direction: {}".format(status.get("direction") or "-"))
         self.write("transfer: {}".format(status.get("transfer_id") or "-"))
         self.write("state: {}".format(session.get("session_state") or "-"))
+        self.write(
+            "destination: {}".format(self.app.application.get_receive_dir())
+        )
         conflict = status.get("pending_conflict")
         if conflict:
             self.write(
@@ -596,11 +778,69 @@ class DirectP2PApp(App):
     TITLE = "DirectP2P"
     BINDINGS = [Binding("q", "quit_app", "Quit")]
 
+    DEFAULT_CSS = """
+    Screen {
+        background: $background;
+    }
+
+    .section-title {
+        color: $primary;
+        text-style: bold;
+        padding: 1 0 0 1;
+    }
+
+    #peers {
+        height: 6;
+        min-height: 6;
+        margin: 0 1;
+    }
+
+    #devices-hint {
+        color: $text-muted;
+        padding: 0 1;
+        height: 2;
+    }
+
+    #transfer-container {
+        height: 7;
+        border: round $surface-lighten-3;
+        margin: 0 1;
+        padding: 1;
+    }
+
+    #transfer-activity {
+        width: 100%;
+        height: 100%;
+        content-align: left middle;
+    }
+
+    #destination-container {
+        height: 5;
+        width: 100%;
+        margin: 0 1;
+    }
+
+    #destination {
+        height: 3;
+        width: 1fr;
+        border: round $surface-lighten-3;
+        padding: 0 1;
+        color: $text;
+    }
+
+    #btn-dest {
+        width: 18;
+        height: 3;
+        margin-left: 1;
+    }
+    """
+
     def __init__(self, application):
         super().__init__()
         self.application = application
         self.devices = []
         self.main_screen = None
+        self._transfer_start = {}
 
     def on_mount(self):
         self.application.subscribe_events(self._on_app_event)
@@ -645,6 +885,17 @@ class DirectP2PApp(App):
         if event.kind == "conflict_received":
             self._ask_conflict(event.data)
             return
+        if event.kind == "transfer_updated":
+            self._show_transfer(event.data.get("session") or {})
+            return
+        if event.kind == "transfer_finished":
+            error = event.data.get("error")
+            status = event.data.get("status") or {}
+            state = status.get("session_state") or "Failed" if error else "Completed"
+            text = "Transfer {}".format(state.lower())
+            if error:
+                text += ": {}".format(error)
+            self._set_transfer_text(text,state=state)
         if event.kind == "transfer_finished" and self.main_screen is not None:
             self.main_screen.write(
                 "finished {} error={}".format(
@@ -680,6 +931,44 @@ class DirectP2PApp(App):
         sessions = self.application.get_resumable_sessions()
         if sessions:
             self.push_screen(InterruptedScreen(sessions))
+
+    def _set_transfer_text(self, text, state = None):
+        for screen in self.screen_stack:
+            if isinstance(screen, DeviceListScreen):
+                screen.query_one("#transfer-activity", Static).update(
+                    Text(text, style=STATE_STYLE.get(state, ""))
+                )
+
+    def _show_transfer(self, session):
+        files = session.get("files") or []
+        total = sum(f.get("size_bytes") or 0 for f in files)
+        done = sum(f.get("offset_bytes") or 0 for f in files)
+        transfer_id = session.get("transfer_id")
+        now = time.monotonic()
+        start = self._transfer_start.setdefault(transfer_id, now)
+        speed = done / max(now - start, 1e-9)
+        percent = 100.0 if total == 0 else min(done / total * 100.0, 100.0)
+        eta = 0 if speed == 0 or done >= total else int((total - done) / speed)
+        filled = int(percent / 5)
+        bar = "█" * filled + "░" * (20 - filled)
+
+        verb = "Sending" if session.get("direction") == "outgoing" else "Receiving"
+        name = files[0].get("original_name") if files else "-"
+        if len(files) > 1:
+            name += " (+{} files)".format(len(files) - 1)
+        peer_id = session.get("peer_device_id")
+        peer = next(
+            (d.get("device_name") for d in self.devices if d.get("device_id") == peer_id),
+            peer_id,
+        )
+
+        state = session.get("session_state")
+        self._set_transfer_text(
+            "{}: {} ({})\nPeer: {}\n{} {:.0f}%   {:.1f} MB/s   ETA {:02d}:{:02d}".format(
+                verb, name, state, peer, bar, percent, speed / 1048576.0, eta // 60, eta % 60
+            ),
+            state
+        )
 
     def action_quit_app(self):
         self.exit()

@@ -267,7 +267,7 @@ Skema lengkap dan aturan kolom ada di `docs/storage-contract.md`. Dokumen ini ti
 
 ### Checkpoint dan resume
 
-- File sementara penerima: `<receive_dir>/<transfer_id>/<file_id>.part`.
+- File sementara penerima: `<receive_dir>/<tanggal_jam>/<file_id>.part`; folder sesi juga berisi `<transfer-id>.txt` sebagai metadata.
 - `PartFileWriter.open(path, *, expected_size, storage, file_id, now_ns=time.time_ns)` membaca checkpoint terakhir, memotong byte di atas checkpoint, dan menolak jika file lebih pendek dari checkpoint.
 - `write_chunk(offset, payload)` menulis payload, `flush`, `fsync`, lalu memanggil `update_file_checkpoint` dengan `expected_previous_offset_bytes=offset`. ACK dikirim setelah checkpoint commit.
 - Resume dinegosiasikan dengan `RESUME`, `RESUME_ACCEPT`, dan `RESUME_REJECT`; receiver mengirim `receiver_offset` dan `expected_sha256`. Timeout ada di `src/network/protocol.py` (`RESUME_TIMEOUT = 20`).
@@ -368,14 +368,14 @@ finally:
 
 | Fitur | Status |
 |---|---|
-| Pause dari `Application` atau UI | belum tersedia |
+| Pause dari `Application` atau UI | tersedia lewat `pause_transfer()` |
 | Cancel transfer keluar | belum tersedia |
 | Callback progress per byte | belum tersedia; progress per file hanya lewat ringkasan 1 detik |
 | Method yang menunggu transfer selesai | belum tersedia |
 | Accept atau reject berdasarkan `transfer_id` | belum tersedia |
 | Retry atau skip untuk transfer keluar atau seluruh sesi | belum tersedia |
 | Hapus riwayat dari `Application` | belum tersedia |
-| Ubah `receive_dir` saat runtime | belum tersedia |
+| Ubah `receive_dir` saat runtime | tersedia lewat `set_receive_dir(path)` |
 | Resume transfer masuk dari sisi lokal | belum tersedia; `resume_transfer` mengembalikan `False` |
 
 ### Perilaku yang perlu diperhatikan
@@ -384,7 +384,7 @@ finally:
 - `send_files` asinkron. Selesai atau gagal hanya terlihat dari event.
 - Approval offer kedaluwarsa setelah 15 detik.
 - Nama file yang bentrok selalu ditangani dengan `rename` di `Application`.
-- Direktori penerima default `DIRECTP2P_RECEIVE_DIR` atau `~/Documents/DirectP2P`; setiap transfer mendapat subfolder `transfer_id`.
+- Direktori penerima default `DIRECTP2P_RECEIVE_DIR` atau `~/Downloads/DirectP2P`; setiap transfer mendapat subfolder `<tanggal_jam>` berisi `<transfer-id>.txt` dan file terima.
 - Peer dianggap offline setelah 15 detik tanpa announce dan dihapus setelah 120 detik.
 - `resume_transfer` membaca koneksi Storage panjang yang dibuat di `start()`, jadi panggil dari thread yang sama dengan pemanggil `start()`.
 - `get_transfer_status`, `get_transfer_history`, `get_resumable_sessions`, `retry_file`, dan `skip_file` membuka koneksi singkat per panggilan.

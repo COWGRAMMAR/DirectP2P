@@ -290,15 +290,16 @@ Wi-Fi juga didukung sebagai jalur tambahan.
 
 ## 6. Penyimpanan File di Penerima
 
--   Direktori dasar penyimpanan adalah folder **Documents/DirectP2P/**
+-   Direktori dasar penyimpanan default adalah folder **Downloads/DirectP2P/**
     milik pengguna.
 -   Direktori dibuat otomatis jika belum tersedia.
--   Lokasi Documents harus mengikuti lokasi standar sistem operasi;
+-   Lokasi Downloads harus mengikuti lokasi standar sistem operasi;
     jangan mengasumsikan path Windows ketika aplikasi berjalan di Linux.
--   Setiap sesi transfer memiliki subfolder sendiri.
+-   Setiap sesi transfer memiliki subfolder sendiri bernama `<tanggal_jam>`.
 -   Semua file dalam sesi yang sama disimpan di subfolder sesi tersebut.
--   MVP tidak menyediakan pemilihan destination folder terpisah untuk
-    setiap transfer.
+-   Setiap subfolder sesi berisi file `<transfer-id>.txt` sebagai metadata.
+-   Pengguna dapat memilih folder tujuan lain lewat perintah `dest`,
+    pemilih folder di TUI, atau API `set_receive_dir`.
 
 ### 6.1 Konflik nama file
 

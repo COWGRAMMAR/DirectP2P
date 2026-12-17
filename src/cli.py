@@ -7,7 +7,8 @@ import time
 from src.app import ApplicationError
 
 HELP = (
-    "commands: devices | send <peer-index> <path> [path...] | "
+    "commands: devices | dest [path|--pick] | "
+    "send <peer-index> <path> [path...] | "
     "send <peer-index> --pick | accept | reject | "
     "conflict <overwrite|rename|skip> | cancel | pause | retry | skip | "
     "resume <transfer-id> [file-id] | pending | status | history [n] | "
@@ -118,6 +119,31 @@ def _cmd_send(app, args, write):
     write("sending {} file(s) to {}".format(len(paths), device.get("device_name")))
 
 
+def _cmd_dest(app, args, write):
+    if not args:
+        write("destination: {}".format(app.get_receive_dir()))
+        return
+    if args[0] == "--pick":
+        try:
+            from src.picker import pick_directory
+
+            selected = pick_directory()
+        except Exception as exc:
+            write("folder picker unavailable: {}".format(exc))
+            return
+        if not selected:
+            write("no folder selected")
+            return
+        path = selected
+    elif len(args) == 1:
+        path = args[0]
+    else:
+        write("usage: dest [path|--pick]")
+        return
+    resolved = app.set_receive_dir(path)
+    write("destination: {}".format(resolved))
+
+
 def _cmd_pending(app, write):
     pending = app.get_transfer_status().get("pending_offer")
     if not pending:
@@ -139,6 +165,7 @@ def _cmd_status(app, write):
     write("direction: {}".format(status.get("direction") or "-"))
     write("transfer: {}".format(status.get("transfer_id") or "-"))
     write("state: {}".format(session.get("session_state") or "-"))
+    write("destination: {}".format(app.get_receive_dir()))
     conflict = status.get("pending_conflict")
     if conflict:
         write(
@@ -207,6 +234,8 @@ def run_cli(app, *, stdin=sys.stdin, stdout=sys.stdout):
         try:
             if command == "devices":
                 _cmd_devices(app, write)
+            elif command == "dest":
+                _cmd_dest(app, args, write)
             elif command == "send":
                 _cmd_send(app, args, write)
             elif command == "accept":

@@ -16,6 +16,7 @@ class FakeApplication:
         self.devices = []
         self.calls = []
         self.pauses = 0
+        self.receive_dir = "received"
 
     def subscribe_events(self, callback):
         self.callback = callback
@@ -27,6 +28,13 @@ class FakeApplication:
 
     def get_devices(self):
         return self.devices
+
+    def get_receive_dir(self):
+        return str(self.receive_dir)
+
+    def set_receive_dir(self, path):
+        self.receive_dir = path
+        return str(path)
 
     def get_transfer_status(self):
         return {
@@ -140,6 +148,24 @@ class TuiSmokeTests(unittest.IsolatedAsyncioTestCase):
             await pilot.press("p", "a", "u", "s", "e", "enter")
             await pilot.pause()
             self.assertEqual(fake.pauses, 1)
+
+    async def test_dest_command_sets_destination(self):
+        fake = FakeApplication()
+        fake.devices = [_peer()]
+        app = DirectP2PApp(fake)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app.screen.query_one("#peers").focus()
+            await pilot.press("enter")
+            await pilot.pause()
+            command = app.screen.query_one("#command", Input)
+            command.focus()
+            await pilot.press(
+                "d", "e", "s", "t", " ", "/", "t", "m", "p", "/", "n", "e", "w",
+                "enter",
+            )
+            await pilot.pause()
+            self.assertEqual(fake.receive_dir, "/tmp/new")
 
 
 if __name__ == "__main__":

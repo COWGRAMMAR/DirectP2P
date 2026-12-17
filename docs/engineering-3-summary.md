@@ -76,25 +76,29 @@ Tabel database yang dipakai: `app_metadata` (device_id), `transfers` (satu baris
 
 ## Perbedaan CLI dan TUI
 
-CLI memakai teks per baris. Cocok untuk uji cepat dan screenshot. Perintahnya antara lain `devices`, `send`, `accept`, `reject`, `conflict`, `cancel`, `pause`, `resume`, `history`, `status`, `quit`.
+CLI memakai teks per baris. Cocok untuk uji cepat dan screenshot. Perintahnya antara lain `devices`, `dest`, `send`, `accept`, `reject`, `conflict`, `cancel`, `pause`, `resume`, `history`, `status`, `quit`.
+
+CLI adalah mode default. TUI hanya aktif jika flag `--tui` diberikan.
 
 Pause manual dipicu dari sisi penerima. Setelah `pause`, penerima mengirim `PAUSE` di batas chunk, pengirim membalas `PAUSE_ACK`, sesi masuk status `Paused`. Perintah `resume <transfer-id>` di sisi penerima melanjutkan sesi yang sedang dijeda. Pause protokol adalah mekanisme internal yang sama, tetapi dipicu otomatis oleh penerima, bukan oleh user.
 
-TUI memakai layar penuh. Saat dibuka, layar pertama menampilkan daftar perangkat yang terhubung. Pilih perangkat lalu tekan `Enter` untuk masuk tampilan utama. Tampilan utama berisi status, progress, log, tombol yang bisa diklik, dan bar perintah di bawah untuk mengetik perintah seperti di CLI. Pindah kembali ke daftar perangkat dengan `Esc`. Di layar daftar, tombol `r` menyegarkan dan `q` keluar. Di tampilan utama, tombol `s` kirim, `y` terima, `n` tolak, `p` jeda, `x` batal, `t` retry, `k` skip, `h` riwayat, `q` keluar.
+TUI memakai layar penuh. Saat dibuka, layar pertama menampilkan daftar perangkat yang terhubung dan folder tujuan aktif. Pilih perangkat lalu tekan `Enter` untuk masuk tampilan utama. Tampilan utama berisi status, progress, log, tombol yang bisa diklik, dan bar perintah di bawah untuk mengetik perintah seperti di CLI. Tombol `Folder` atau perintah `dest --pick` membuka pemilih folder tujuan. Pindah kembali ke daftar perangkat dengan `Esc`. Di layar daftar, tombol `r` menyegarkan dan `q` keluar. Di tampilan utama, tombol `s` kirim, `y` terima, `n` tolak, `p` jeda, `x` batal, `t` retry, `k` skip, `h` riwayat, `q` keluar.
 
 ## Cara menjalankan
 
 ```
 cd D:\TUGAS_PROJECT\JARKOM\DirectP2P
-python -m src.main          # CLI
+python -m src.main          # CLI (default)
 python -m src.main --tui    # TUI
 python -m unittest discover -s tests
 ```
 
+File masuk disimpan ke `~/Downloads/DirectP2P/<tanggal_jam>/`. Di dalam folder itu ada file `<transfer-id>.txt` berisi metadata transfer. Folder tujuan bisa diganti saat runtime dengan perintah `dest <path>` atau `dest --pick`.
+
 Variabel lingkungan yang relevan:
 
 - `DIRECTP2P_DB`: lokasi database, default `data/history.db`.
-- `DIRECTP2P_RECEIVE_DIR`: folder terima, default `Documents/DirectP2P`.
+- `DIRECTP2P_RECEIVE_DIR`: folder terima, default `Downloads/DirectP2P`.
 - `DIRECTP2P_ALLOWED_DIRS`: folder yang boleh dikirim, dipisah `;` di Windows.
 
 ## Uji di LAN

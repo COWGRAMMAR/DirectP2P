@@ -26,7 +26,8 @@ python -m src.main
 Overrides environment:
 
 - `DIRECTP2P_DB` menetukan path basis data SQLite. Nilai default adalah `data/history.db`.
-- `DIRECTP2P_RECEIVE_DIR` menetukan direktori terima. Nilai default adalah `Documents/DirectP2P`.
+- `DIRECTP2P_RECEIVE_DIR` menetukan direktori terima. Nilai default adalah `Downloads/DirectP2P`.
+- Folder tujuan juga bisa diganti saat aplikasi berjalan dengan perintah `dest <path>` atau `dest --pick`.
 - `DIRECTP2P_ALLOWED_DIRS` membatasi direktori sumber yang boleh dikirim, dipisah `os.pathsep` (`;` di Windows, `:` di Linux). Kosong berarti tanpa batas.
 
 Contoh peluncuran dengan override:

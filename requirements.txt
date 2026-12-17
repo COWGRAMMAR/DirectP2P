@@ -1,4 +1,4 @@
-textual
-rich
-psutil
+textual==8.2.8
+rich==15.0.0
+psutil==7.2.2
 pyinstaller
