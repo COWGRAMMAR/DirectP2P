@@ -297,7 +297,7 @@ class Receiver:
 
     def _next_session_dir(self):
         stamp = datetime.fromtimestamp(self._now_ns() / 1_000_000_000).strftime(
-            "%Y-%m-%d_%H-%M-%S"
+            "%d-%m-%Y"
         )
         base = self._base_dir
         candidate = base / stamp
@@ -872,6 +872,12 @@ class Receiver:
                         raise ProtocolViolation("COMPLETE for a different file")
                     if writer.offset != f.size:
                         raise ProtocolViolation("COMPLETE before all bytes arrived")
+                    break
+
+                if kind == "CANCEL":
+                    if header.get("transfer_id") != transfer_id:
+                        raise ProtocolViolation("CANCEL for a different transfer")
+                    cancelled = True
                     break
 
                 if kind != "CHUNK":

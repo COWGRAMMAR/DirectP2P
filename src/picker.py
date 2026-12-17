@@ -22,8 +22,8 @@ def pick_files(title="Select files to send"):
             parent=root,
             title=title,
             filetypes=[
-                ("Images", "*.jpg *.jpeg *.png *.gif *.bmp *.webp"),
                 ("All files", "*.*"),
+                ("Images", "*.jpg *.jpeg *.png *.gif *.bmp *.webp"),
             ],
         )
         return [str(path) for path in selected]

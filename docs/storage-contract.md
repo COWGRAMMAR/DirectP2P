@@ -92,7 +92,7 @@ Satu baris merepresentasikan satu sesi transfer.
 | `created_at_ns` | `INTEGER` | NOT NULL | Waktu sesi dicatat lokal. |
 | `updated_at_ns` | `INTEGER` | NOT NULL | Waktu pembaruan metadata sesi terakhir. |
 | `completed_at_ns` | `INTEGER` | NULL | Waktu sesi mencapai state terminal/selesai diproses; NULL jika belum. |
-| `session_dir` | `TEXT` | NULL | Direktori sesi penerima di bawah Downloads/DirectP2P/<tanggal_jam> untuk `incoming`; NULL untuk `outgoing` atau jika belum dibuat. |
+| `session_dir` | `TEXT` | NULL | Direktori sesi penerima di bawah Downloads/DirectP2P/<DD-MM-YYYY> untuk `incoming`; NULL untuk `outgoing` atau jika belum dibuat. |
 | `last_error_code` | `TEXT` | NULL | Kode error ringkas terakhir, opsional untuk diagnosis/history. |
 | `last_error_message` | `TEXT` | NULL | Pesan error ringkas terakhir, tidak untuk data sensitif. |
 
