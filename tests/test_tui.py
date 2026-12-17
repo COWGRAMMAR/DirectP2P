@@ -692,5 +692,98 @@ class TuiFolderTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("0 file(s), 2 directory(es)", summary)
 
 
+    async def test_conflict_screen_mounts_and_scrolls_long_path(self):
+        fake = FakeApplication()
+        app = DirectP2PApp(fake)
+        async with app.run_test(size=(50, 16)) as pilot:
+            await pilot.pause()
+            app._ask_conflict(
+                {"name": "a" * 80, "destination": "C:/" + "folder/" * 20}
+            )
+            await pilot.pause()
+            self.assertEqual(app.screen.file_name, "a" * 80)
+            scroll = app.screen.query_one("#conflict-scroll")
+            self.assertGreater(scroll.region.height, 0)
+            buttons = app.screen.query_one(".dialog-actions")
+            self.assertLessEqual(buttons.region.y + buttons.region.height, 16)
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, DeviceListScreen)
+
+    async def test_dialogs_fit_small_terminal_and_main_log_resizes(self):
+        fake = FakeApplication()
+        fake.devices = [_peer()]
+        app = DirectP2PApp(fake)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            body = app.screen.query_one("#device-body")
+            self.assertEqual(body.region.height, 22)
+            await pilot.resize_terminal(50, 16)
+            await pilot.pause()
+            self.assertEqual(app.screen.query_one("#device-body").region.height, 14)
+            await pilot.resize_terminal(80, 24)
+            await pilot.pause()
+
+            app.screen.query_one("#peers").focus()
+            await pilot.press("enter")
+            await pilot.pause()
+            small_log = app.screen.query_one("#log").region.height
+            await pilot.resize_terminal(120, 40)
+            await pilot.pause()
+            self.assertGreater(app.screen.query_one("#log").region.height, small_log)
+            await pilot.resize_terminal(50, 16)
+            await pilot.pause()
+            self.assertIsInstance(app.screen, MainScreen)
+            actions = app.screen.query_one("#main-actions")
+            self.assertLessEqual(actions.region.y + actions.region.height, 16)
+
+            await pilot.press("s")
+            await pilot.pause()
+            dialog = app.screen.query_one(".dialog")
+            scroll = app.screen.query_one("#preview-scroll")
+            buttons = app.screen.query_one(".dialog-actions")
+            self.assertLessEqual(
+                scroll.region.y + scroll.region.height,
+                dialog.region.y + dialog.region.height,
+            )
+            self.assertLessEqual(
+                buttons.region.y + buttons.region.height,
+                dialog.region.y + dialog.region.height,
+            )
+            await pilot.press("escape")
+            await pilot.pause()
+
+            app._ask_offer(
+                {
+                    "transfer_id": "t1",
+                    "peer_device_id": "peer-1",
+                    "root_name": "Big",
+                    "directory_count": 1,
+                    "files": [
+                        {
+                            "name": "f{}.bin".format(i),
+                            "relative_path": "Big/f{}.bin".format(i),
+                            "size": 1,
+                        }
+                        for i in range(200)
+                    ],
+                }
+            )
+            await pilot.pause()
+            dialog = app.screen.query_one(".offer-dialog")
+            buttons = app.screen.query_one(".offer-actions")
+            scroll = app.screen.query_one("#offer-scroll")
+            self.assertLessEqual(
+                buttons.region.y + buttons.region.height,
+                dialog.region.y + dialog.region.height,
+            )
+            self.assertLessEqual(
+                scroll.region.y + scroll.region.height,
+                dialog.region.y + dialog.region.height,
+            )
+            await pilot.press("n")
+            await pilot.pause()
+
+
 if __name__ == "__main__":
     unittest.main()
