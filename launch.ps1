@@ -1,4 +1,8 @@
 param(
+    [switch]$Help,
+    [switch]$Cli,
+    [switch]$Tui,
+    [switch]$NoSetup,
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$Flags
 )
@@ -22,8 +26,9 @@ Examples:
 "@
 }
 
-$cli = $false
-$noSetup = $false
+$cli = [bool]$Cli
+$noSetup = [bool]$NoSetup
+if ($Help) { Show-Help; exit 0 }
 foreach ($flag in $Flags) {
     switch -Regex ($flag) {
         '^--?help$' { Show-Help; exit 0 }
@@ -74,6 +79,7 @@ $extra = @()
 if ($cli) { $extra += '--cli' }
 
 if ($kind -eq 'conda') {
+    (& conda shell.powershell hook) | Out-String | Invoke-Expression
     conda activate directp2p
     if (-not $?) { Write-Error "Failed to activate conda env directp2p"; exit 1 }
     $active = conda env list | Where-Object { $_ -match '\*' -and $_ -match 'directp2p' }
