@@ -131,6 +131,35 @@ class OfferScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
+class QuitScreen(ModalScreen[bool]):
+    BINDINGS = [
+        Binding("y", "confirm", "Exit"),
+        Binding("n", "cancel", "Stay"),
+        Binding("escape", "cancel", "Stay"),
+    ]
+
+    def compose(self) -> ComposeResult:
+        yield Vertical(
+            Label("Exit DirectP2P?"),
+            Static("Press y to exit or n to stay.", id="quit-message"),
+            Horizontal(
+                Button("Exit", variant="error", id="confirm"),
+                Button("Stay", id="cancel"),
+                classes="dialog-actions",
+            ),
+            classes="dialog",
+        )
+
+    def on_button_pressed(self, event):
+        self.dismiss(event.button.id == "confirm")
+
+    def action_confirm(self):
+        self.dismiss(True)
+
+    def action_cancel(self):
+        self.dismiss(False)
+
+
 class ConflictScreen(ModalScreen[str]):
     BINDINGS = [Binding("escape", "rename", "Rename")]
 
@@ -612,7 +641,7 @@ class DeviceListScreen(Screen):
         self.query_one("#destination", Input).value = resolved
 
     def action_quit_app(self):
-        self.app.exit()
+        self.app.push_screen(QuitScreen(), self.app.on_quit_confirmed)
 
 
 class MainScreen(Screen):
@@ -767,7 +796,9 @@ class MainScreen(Screen):
                     )
             elif command == "cancel":
                 self.write(
-                    "cancelled" if app.cancel_transfer() else "no active transfer"
+                    "cancel requested"
+                    if app.cancel_transfer()
+                    else "no active transfer"
                 )
             elif command == "pause":
                 self.write(
@@ -958,7 +989,7 @@ class MainScreen(Screen):
 
     def action_cancel(self):
         if self.app.application.cancel_transfer():
-            self.write("cancelled")
+            self.write("cancel requested")
         else:
             self.write("no active transfer")
 
@@ -979,7 +1010,7 @@ class MainScreen(Screen):
         self.app.open_devices()
 
     def action_quit_app(self):
-        self.app.exit()
+        self.app.push_screen(QuitScreen(), self.app.on_quit_confirmed)
 
 
 class DirectP2PApp(App):
@@ -1314,8 +1345,12 @@ class DirectP2PApp(App):
             state,
         )
 
+    def on_quit_confirmed(self, confirmed):
+        if confirmed:
+            self.exit()
+
     def action_quit_app(self):
-        self.exit()
+        self.push_screen(QuitScreen(), self.on_quit_confirmed)
 
 
 def run_tui(application):

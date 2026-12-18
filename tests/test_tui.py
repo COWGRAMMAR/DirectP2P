@@ -12,6 +12,7 @@ from src.tui.app import (
     DirectP2PApp,
     HistoryScreen,
     MainScreen,
+    QuitScreen,
     SendScreen,
 )
 
@@ -150,6 +151,28 @@ class TuiSmokeTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(app.screen, DeviceListScreen)
             table = app.screen.query_one("#peers")
             self.assertEqual(table.row_count, 1)
+
+    async def test_q_requires_confirmation_before_exit(self):
+        fake = FakeApplication()
+        fake.devices = [_peer()]
+        app = DirectP2PApp(fake)
+        async with app.run_test() as pilot:
+            with mock.patch.object(app, "exit") as exit_app:
+                await pilot.press("q")
+                await pilot.pause()
+                self.assertIsInstance(app.screen, QuitScreen)
+                exit_app.assert_not_called()
+
+                await pilot.press("n")
+                await pilot.pause()
+                self.assertIsInstance(app.screen, DeviceListScreen)
+                exit_app.assert_not_called()
+
+                await pilot.press("q")
+                await pilot.pause()
+                await pilot.press("y")
+                await pilot.pause()
+                exit_app.assert_called_once()
 
     async def test_selecting_device_opens_main_screen(self):
         fake = FakeApplication()
@@ -600,7 +623,7 @@ class TuiFolderTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any("no active transfer" in line for line in logs))
             fake.cancel_result = True
             app.screen.action_cancel()
-            self.assertIn("cancelled", logs)
+            self.assertIn("cancel requested", logs)
             app._handle_event(
                 SimpleNamespace(
                     kind="transfer_finished",

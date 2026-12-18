@@ -14,6 +14,10 @@ _RESERVED_NAMES = frozenset(
 _FORBIDDEN_CHARS = frozenset(':*?"<>|')
 
 
+class FolderScanCancelled(Exception):
+    pass
+
+
 @dataclass(frozen=True)
 class ScannedFile:
     path: Path
@@ -56,7 +60,10 @@ def _check_relative_path(relative):
         _check_segment(segment)
 
 
-def scan_folder(root):
+def scan_folder(root, cancel_event=None):
+    def cancelled():
+        return cancel_event is not None and cancel_event.is_set()
+
     root = Path(root).absolute()
     if root.is_symlink() or not root.is_dir():
         raise ValueError(
@@ -73,6 +80,8 @@ def scan_folder(root):
     for dirpath, dirnames, filenames in os.walk(
         root, topdown=True, followlinks=False, onerror=raise_error
     ):
+        if cancelled():
+            raise FolderScanCancelled()
         base = Path(dirpath)
         # os.walk lists symlinked directories even with followlinks=False.
         kept = []
@@ -83,6 +92,8 @@ def scan_folder(root):
                 kept.append(name)
         dirnames[:] = kept
         for name in filenames:
+            if cancelled():
+                raise FolderScanCancelled()
             path = base / name
             if path.is_symlink():
                 skipped_symlinks += 1
