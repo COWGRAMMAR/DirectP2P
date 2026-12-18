@@ -410,13 +410,16 @@ class ReceiverTestBase(unittest.TestCase):
 
 class SessionDirTests(ReceiverTestBase):
     def test_default_base_dir_is_downloads(self):
-        with mock.patch.dict(os.environ, {"DIRECTP2P_RECEIVE_DIR": ""}):
+        with mock.patch.dict(os.environ, {"DIRECTP2P_RECEIVE_DIR": ""}), mock.patch(
+            "src.transfer.receiver.default_receive_dir",
+            return_value=Path.home() / "Downloads" / "DirectP2P",
+        ):
             receiver = Receiver(self.storage, device_id=SELF_ID)
         self.assertEqual(receiver._base_dir, Path.home() / "Downloads" / "DirectP2P")
 
     def test_session_dir_collision_gets_suffix(self):
         ns = 1_700_000_000_000_000_000
-        stamp = datetime.fromtimestamp(ns / 1_000_000_000).strftime("%Y-%m-%d_%H-%M-%S")
+        stamp = datetime.fromtimestamp(ns / 1_000_000_000).strftime("%d-%m-%Y")
         (self.base_dir / stamp).mkdir(parents=True)
         receiver = self.receiver(now_ns=lambda: ns)
         self.assertEqual(receiver._next_session_dir().name, stamp + "-2")

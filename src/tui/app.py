@@ -106,11 +106,16 @@ class OfferScreen(ModalScreen[bool]):
             lines.extend("  " + f.get("name", "?") for f in self.files)
         yield Vertical(
             Label("Incoming transfer from {}".format(self.peer_device_id)),
-            Static("\n".join(lines), id="offer-summary"),
             Horizontal(
                 Button("Accept", variant="success", id="accept"),
                 Button("Reject", variant="error", id="reject"),
+                classes="offer-actions",
             ),
+            VerticalScroll(
+                Static("\n".join(lines), id="offer-summary"),
+                id="offer-scroll",
+            ),
+            classes="dialog offer-dialog",
         )
 
     def on_button_pressed(self, event):
@@ -131,18 +136,28 @@ class ConflictScreen(ModalScreen[str]):
 
     def __init__(self, name, destination):
         super().__init__()
-        self.name = name
+        self.file_name = name
         self.destination = destination
 
     def compose(self) -> ComposeResult:
         yield Vertical(
             Label("Name conflict"),
-            Static("{} already exists at\n{}".format(self.name, self.destination)),
+            VerticalScroll(
+                Static(
+                    "{} already exists at\n{}".format(
+                        self.file_name, self.destination
+                    ),
+                    id="conflict-message",
+                ),
+                id="conflict-scroll",
+            ),
             Horizontal(
                 Button("Overwrite", variant="error", id="overwrite"),
                 Button("Rename", variant="primary", id="rename"),
                 Button("Skip", id="skip"),
+                classes="dialog-actions",
             ),
+            classes="dialog",
         )
 
     def on_button_pressed(self, event):
@@ -171,9 +186,14 @@ class SendScreen(ModalScreen[list]):
                 Button("Pick folder", id="pick-folder"),
                 Button("Send", variant="primary", id="send"),
                 Button("Cancel", id="cancel"),
+                classes="dialog-actions",
             ),
-            Static("", id="preview"),
-            Static("", id="error"),
+            VerticalScroll(
+                Static("", id="preview"),
+                Static("", id="error"),
+                id="preview-scroll",
+            ),
+            classes="dialog",
         )
 
     def _paths(self):
@@ -188,37 +208,80 @@ class SendScreen(ModalScreen[list]):
         self._picked_text = ";".join(paths)
         self.query_one("#paths", Input).value = self._picked_text
 
-    def _start_preview(self, path):
-        self.query_one("#preview", Static).update("scanning...")
-        self.run_worker(self._preview(path), exit_on_error=False)
-
-    async def _preview(self, path):
+    def _start_preview(self, paths):
+        if isinstance(paths, str):
+            paths = [paths]
+        paths = list(paths)
         try:
-            data = await asyncio.to_thread(self.app.application.preview_folder, path)
-        except Exception as exc:
-            self.query_one("#error", Static).update(
-                "preview unavailable: {}".format(exc)
-            )
-            return
+            self.query_one("#preview", Static).update("scanning...")
+        except Exception:
+            pass
+        self.run_worker(self._preview(paths), exit_on_error=False)
+
+    @staticmethod
+    def _file_preview_lines(paths):
+        total = 0
+        names = []
+        for path in paths:
+            try:
+                total += os.path.getsize(path)
+            except OSError:
+                pass
+            names.append(os.path.basename(path) or path)
         lines = [
-            "Folder: {}".format(data["root_name"]),
-            "Files: {}   Directories: {}   Size: {}".format(
-                data["file_count"],
-                data["directory_count"],
-                _format_size(data["total_size"]),
-            ),
+            "Files: {}   Size: {}".format(len(paths), _format_size(total)),
         ]
-        if data["skipped_symlinks"]:
-            lines.append(
-                "Warning: {} symlink(s) skipped".format(data["skipped_symlinks"])
-            )
-        if data["header_bytes"] > data["limit_bytes"]:
-            lines.append(
-                "Warning: offer is {} bytes, limit {} bytes; split the folder".format(
-                    data["header_bytes"], data["limit_bytes"]
+        lines.extend("  " + name for name in names[:20])
+        if len(names) > 20:
+            lines.append("  ... and {} more".format(len(names) - 20))
+        return lines
+
+    async def _preview(self, paths):
+        try:
+            if len(paths) == 1 and os.path.isdir(paths[0]):
+                data = await asyncio.to_thread(
+                    self.app.application.preview_folder, paths[0]
                 )
-            )
-        self.query_one("#preview", Static).update("\n".join(lines))
+                lines = [
+                    "Folder: {}".format(data["root_name"]),
+                    "Files: {}   Directories: {}   Size: {}".format(
+                        data["file_count"],
+                        data["directory_count"],
+                        _format_size(data["total_size"]),
+                    ),
+                ]
+                if data.get("skipped_symlinks"):
+                    lines.append(
+                        "Warning: {} symlink(s) skipped".format(
+                            data["skipped_symlinks"]
+                        )
+                    )
+                if data.get("header_bytes", 0) > data.get("limit_bytes", 0):
+                    lines.append(
+                        "Warning: offer is {} bytes, limit {} bytes; split the folder".format(
+                            data["header_bytes"], data["limit_bytes"]
+                        )
+                    )
+                files = data.get("files") or []
+                if files:
+                    lines.append("Files:")
+                    lines.extend("  " + name for name in files[:20])
+                    if len(files) > 20:
+                        lines.append("  ... and {} more".format(len(files) - 20))
+            else:
+                lines = await asyncio.to_thread(self._file_preview_lines, paths)
+        except Exception as exc:
+            try:
+                self.query_one("#error", Static).update(
+                    "preview unavailable: {}".format(exc)
+                )
+            except Exception:
+                pass
+            return
+        try:
+            self.query_one("#preview", Static).update("\n".join(lines))
+        except Exception:
+            pass
 
     def _submit(self):
         paths = self._paths()
@@ -230,6 +293,18 @@ class SendScreen(ModalScreen[list]):
 
     def on_input_submitted(self, event):
         self._submit()
+
+    def on_input_changed(self, event):
+        if event.input.id != "paths":
+            return
+        raw = event.value
+        if self._picked is not None and raw == self._picked_text:
+            return
+        candidates = [
+            p.strip() for p in raw.replace("\n", ";").split(";") if p.strip()
+        ]
+        if candidates and all(os.path.exists(p) for p in candidates):
+            self._start_preview(candidates)
 
     def on_button_pressed(self, event):
         button_id = event.button.id
@@ -248,6 +323,7 @@ class SendScreen(ModalScreen[list]):
             if picked:
                 self.mode = "files"
                 self._set_paths(picked)
+                self._start_preview(picked)
         elif button_id == "pick-folder":
             try:
                 from src.picker import pick_directory
@@ -278,6 +354,7 @@ class HistoryScreen(ModalScreen[None]):
             Label("Transfer history", id="history-title"),
             DataTable(id="history", cursor_type="row"),
             Button("Close", id="close"),
+            classes="dialog",
         )
 
     def on_mount(self):
@@ -351,8 +428,12 @@ class HistoryDetailScreen(ModalScreen[None]):
         ]
         yield Vertical(
             Label("Transfer detail"),
-            Static(Text("\n".join(lines))),
+            VerticalScroll(
+                Static(Text("\n".join(lines)), id="detail-text"),
+                id="detail-scroll",
+            ),
             Button("Close", id="close"),
+            classes="dialog",
         )
 
     def on_button_pressed(self, event):
@@ -376,8 +457,10 @@ class InterruptedScreen(ModalScreen[None]):
             Horizontal(
                 Button("Resume selected", variant="primary", id="resume"),
                 Button("Close", id="close"),
+                classes="dialog-actions",
             ),
             Static("", id="note"),
+            classes="dialog",
         )
 
     def on_mount(self):
@@ -439,14 +522,15 @@ class DeviceListScreen(Screen):
             ),
             Static("DESTINATION", classes="section-title"),
             Horizontal(
-                Static(
-                    f"Destination: {self.app.application.get_receive_dir()}",
+                Input(
+                    value=self.app.application.get_receive_dir(),
+                    placeholder="Destination folder path",
                     id="destination",
-                    markup=False,
                 ),
                 Button("Change Folder", id="btn-dest"),
                 id="destination-container",
             ),
+            id="device-body",
         )
 
         yield Footer()
@@ -476,7 +560,9 @@ class DeviceListScreen(Screen):
             else "No devices found. Waiting for nearby devices..."
         )
         destination = self.app.application.get_receive_dir()
-        self.query_one("#destination", Static).update(f"destination: {destination}")
+        field = self.query_one("#destination", Input)
+        if not field.has_focus and field.value != destination:
+            field.value = destination
 
     def _selected_device(self):
         table = self.query_one("#peers", DataTable)
@@ -506,6 +592,19 @@ class DeviceListScreen(Screen):
         if event.button.id == "btn-dest":
             self._pick_destination()
 
+    def on_input_submitted(self, event):
+        if event.input.id != "destination":
+            return
+        event.stop()
+        path = event.value.strip()
+        try:
+            resolved = self.app.application.set_receive_dir(path)
+        except Exception as exc:
+            self.app.notify(str(exc), severity="error")
+            return
+        event.input.value = resolved
+        event.input.blur()
+
     def _pick_destination(self):
         try:
             resolved = _choose_destination(self.app.application)
@@ -514,9 +613,7 @@ class DeviceListScreen(Screen):
             return
         if resolved is None:
             return
-        self.query_one("#destination", Static).update(
-            "destination: {}".format(resolved)
-        )
+        self.query_one("#destination", Input).value = resolved
 
     def action_quit_app(self):
         self.app.exit()
@@ -553,11 +650,13 @@ class MainScreen(Screen):
                 Button("Pause", id="btn-pause"),
                 Button("Folder", id="btn-folder"),
                 Button("Devices", id="btn-back"),
+                id="main-actions",
             ),
             Input(
                 placeholder="type a command, e.g. help | dest --pick | pause",
                 id="command",
             ),
+            id="main-body",
         )
         yield Footer()
 
@@ -672,10 +771,7 @@ class MainScreen(Screen):
                     )
             elif command == "cancel":
                 self.write(
-                    "cancelled"
-                    if app.cancel_transfer()
-                    else "no active incoming transfer "
-                    "(incoming-only; outgoing cancel is not supported yet)"
+                    "cancelled" if app.cancel_transfer() else "no active transfer"
                 )
             elif command == "pause":
                 self.write(
@@ -865,11 +961,10 @@ class MainScreen(Screen):
             self.write("no active incoming transfer")
 
     def action_cancel(self):
-        if not self.app.application.cancel_transfer():
-            self.write(
-                "no active incoming transfer "
-                "(incoming-only; outgoing cancel is not supported yet)"
-            )
+        if self.app.application.cancel_transfer():
+            self.write("cancelled")
+        else:
+            self.write("no active transfer")
 
     def action_retry(self):
         if not self.app.application.retry_file():
@@ -900,55 +995,166 @@ class DirectP2PApp(App):
         background: $background;
     }
 
+    ModalScreen {
+        align: center middle;
+        padding: 1;
+    }
+
     .section-title {
         color: $primary;
         text-style: bold;
-        padding: 1 0 0 1;
+        padding: 1 0 0 0;
+        height: auto;
+        width: 100%;
+    }
+
+    #device-body {
+        width: 100%;
+        height: 1fr;
     }
 
     #peers {
-        height: 6;
-        min-height: 6;
-        margin: 0 1;
+        height: auto;
+        min-height: 4;
+        max-height: 10;
+        margin: 0;
+        width: 100%;
     }
 
     #devices-hint {
         color: $text-muted;
-        padding: 0 1;
-        height: 2;
+        padding: 0;
+        height: auto;
+        min-height: 1;
+        width: 100%;
     }
 
     #transfer-container {
-        height: 7;
+        height: auto;
+        min-height: 4;
+        max-height: 7;
         border: round $surface-lighten-3;
-        margin: 0 1;
+        margin: 0;
         padding: 1;
+        width: 100%;
     }
 
     #transfer-activity {
         width: 100%;
-        height: 100%;
+        height: auto;
         content-align: left middle;
     }
 
     #destination-container {
-        height: 5;
+        height: auto;
+        min-height: 3;
         width: 100%;
-        margin: 0 1;
+        margin: 0;
     }
 
     #destination {
         height: 3;
         width: 1fr;
+        min-width: 0;
         border: round $surface-lighten-3;
         padding: 0 1;
         color: $text;
     }
 
     #btn-dest {
-        width: 18;
+        width: auto;
+        min-width: 14;
         height: 3;
         margin-left: 1;
+    }
+
+    #main-body {
+        width: 100%;
+        height: 1fr;
+        padding: 0 1;
+    }
+
+    #peer, #status, #transfer {
+        width: 100%;
+        height: auto;
+    }
+
+    #log {
+        width: 100%;
+        height: 1fr;
+        min-height: 3;
+        border: round $surface-lighten-3;
+    }
+
+    #main-actions {
+        width: 100%;
+        height: auto;
+        overflow-x: auto;
+    }
+
+    #main-actions Button {
+        width: 1fr;
+        min-width: 6;
+        margin-right: 1;
+    }
+
+    #command {
+        width: 100%;
+        height: 3;
+    }
+
+    .dialog, .offer-dialog {
+        width: 96%;
+        max-width: 100%;
+        height: 94%;
+        max-height: 100%;
+        border: round $surface-lighten-3;
+        padding: 0 1;
+        overflow: hidden;
+    }
+
+    .dialog Label, .dialog Static, .dialog Input, .offer-dialog Label {
+        width: 100%;
+    }
+
+    .dialog-actions, .offer-actions {
+        width: 100%;
+        height: auto;
+        overflow-x: auto;
+        margin-bottom: 1;
+    }
+
+    .dialog-actions Button, .offer-actions Button {
+        width: 1fr;
+        min-width: 6;
+        margin-right: 1;
+    }
+
+    #offer-scroll, #preview-scroll, #detail-scroll, #conflict-scroll {
+        width: 100%;
+        height: 1fr;
+        min-height: 1;
+    }
+
+    #offer-summary, #preview, #error, #detail-text, #conflict-message, #note {
+        width: 100%;
+        height: auto;
+    }
+
+    #paths {
+        width: 100%;
+        height: 3;
+    }
+
+    #history, #sessions {
+        width: 100%;
+        height: 1fr;
+        min-height: 3;
+    }
+
+    #history-title {
+        width: 100%;
+        height: auto;
     }
     """
 

@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 
@@ -35,6 +36,7 @@ class FakeApplication:
             "skipped_symlinks": 0,
             "header_bytes": 0,
             "limit_bytes": 32768,
+            "files": [],
         }
         self.status_session = None
 
@@ -273,6 +275,92 @@ class TuiSmokeTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
             choose_destination.assert_called_once_with(fake)
 
+    async def test_destination_input_is_editable_without_picker(self):
+        fake = FakeApplication()
+        fake.devices = [_peer()]
+        app = DirectP2PApp(fake)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            field = app.screen.query_one("#destination", Input)
+            self.assertEqual(field.value, "received")
+            field.focus()
+            field.value = "/headless/new-destination"
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertEqual(fake.receive_dir, "/headless/new-destination")
+
+    async def test_offer_screen_pins_actions_above_scrollable_summary(self):
+        fake = FakeApplication()
+        app = DirectP2PApp(fake)
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._ask_offer(
+                {
+                    "transfer_id": "t1",
+                    "peer_device_id": "peer-1",
+                    "root_name": "Big",
+                    "directory_count": 1,
+                    "files": [
+                        {"name": "f{}.bin".format(i), "relative_path": "Big/f{}.bin".format(i), "size": 1}
+                        for i in range(200)
+                    ],
+                }
+            )
+            await pilot.pause()
+            screen = app.screen
+            actions = screen.query_one(".offer-actions")
+            scroll = screen.query_one("#offer-scroll")
+            self.assertEqual(actions.children[0].id, "accept")
+            self.assertEqual(actions.children[1].id, "reject")
+            self.assertIs(screen.query_one("#offer-summary").parent, scroll)
+
+    async def test_send_screen_pick_files_shows_preview_for_any_extension(self):
+        fake = FakeApplication()
+        fake.devices = [_peer()]
+        app = DirectP2PApp(fake)
+        async with app.run_test() as pilot:
+            await _open_main(pilot, app)
+            await pilot.press("s")
+            await pilot.pause()
+            screen = app.screen
+            with tempfile.TemporaryDirectory() as tmp:
+                custom = os.path.join(tmp, "archive.xyz")
+                with open(custom, "wb") as handle:
+                    handle.write(b"12345")
+                with mock.patch("src.picker.pick_files", return_value=[custom]):
+                    await pilot.click("#pick")
+                    await pilot.pause(0.2)
+                preview = str(screen.query_one("#preview", Static).content)
+                self.assertIn("Files: 1", preview)
+                self.assertIn("archive.xyz", preview)
+
+    async def test_send_screen_typed_folder_path_shows_preview(self):
+        fake = FakeApplication()
+        fake.devices = [_peer()]
+        fake.preview_result = {
+            "root_name": "Typed",
+            "file_count": 2,
+            "directory_count": 0,
+            "total_size": 8,
+            "skipped_symlinks": 0,
+            "header_bytes": 100,
+            "limit_bytes": 32768,
+            "files": ["typed.md", "nested/data.json"],
+        }
+        app = DirectP2PApp(fake)
+        async with app.run_test() as pilot:
+            await _open_main(pilot, app)
+            await pilot.press("s")
+            await pilot.pause()
+            screen = app.screen
+            with tempfile.TemporaryDirectory() as tmp:
+                screen.query_one("#paths", Input).value = tmp
+                await pilot.pause(0.2)
+                self.assertEqual(fake.preview_calls, [tmp])
+                preview = str(screen.query_one("#preview", Static).content)
+                self.assertIn("typed.md", preview)
+                self.assertIn("nested/data.json", preview)
+
     async def test_dest_command_sets_destination(self):
         fake = FakeApplication()
         fake.devices = [_peer()]
@@ -495,7 +583,7 @@ class TuiFolderTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("100%", text)
             self.assertIn("0/0", text)
 
-    async def test_cancel_reports_incoming_only_and_cancelled_state(self):
+    async def test_cancel_reports_no_active_and_cancelled_state(self):
         fake = FakeApplication()
         fake.devices = [_peer()]
         app = DirectP2PApp(fake)
@@ -505,7 +593,10 @@ class TuiFolderTests(unittest.IsolatedAsyncioTestCase):
             app.screen.write = logs.append
             app.screen.action_cancel()
             self.assertEqual(fake.cancels, 1)
-            self.assertTrue(any("incoming-only" in line for line in logs))
+            self.assertTrue(any("no active transfer" in line for line in logs))
+            fake.cancel_result = True
+            app.screen.action_cancel()
+            self.assertIn("cancelled", logs)
             app._handle_event(
                 SimpleNamespace(
                     kind="transfer_finished",
@@ -599,6 +690,99 @@ class TuiFolderTests(unittest.IsolatedAsyncioTestCase):
             summary = str(app.screen.query_one("#offer-summary", Static).content)
             self.assertIn("Folder: Empty", summary)
             self.assertIn("0 file(s), 2 directory(es)", summary)
+
+
+    async def test_conflict_screen_mounts_and_scrolls_long_path(self):
+        fake = FakeApplication()
+        app = DirectP2PApp(fake)
+        async with app.run_test(size=(50, 16)) as pilot:
+            await pilot.pause()
+            app._ask_conflict(
+                {"name": "a" * 80, "destination": "C:/" + "folder/" * 20}
+            )
+            await pilot.pause()
+            self.assertEqual(app.screen.file_name, "a" * 80)
+            scroll = app.screen.query_one("#conflict-scroll")
+            self.assertGreater(scroll.region.height, 0)
+            buttons = app.screen.query_one(".dialog-actions")
+            self.assertLessEqual(buttons.region.y + buttons.region.height, 16)
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, DeviceListScreen)
+
+    async def test_dialogs_fit_small_terminal_and_main_log_resizes(self):
+        fake = FakeApplication()
+        fake.devices = [_peer()]
+        app = DirectP2PApp(fake)
+        async with app.run_test(size=(80, 24)) as pilot:
+            await pilot.pause()
+            body = app.screen.query_one("#device-body")
+            self.assertEqual(body.region.height, 22)
+            await pilot.resize_terminal(50, 16)
+            await pilot.pause()
+            self.assertEqual(app.screen.query_one("#device-body").region.height, 14)
+            await pilot.resize_terminal(80, 24)
+            await pilot.pause()
+
+            app.screen.query_one("#peers").focus()
+            await pilot.press("enter")
+            await pilot.pause()
+            small_log = app.screen.query_one("#log").region.height
+            await pilot.resize_terminal(120, 40)
+            await pilot.pause()
+            self.assertGreater(app.screen.query_one("#log").region.height, small_log)
+            await pilot.resize_terminal(50, 16)
+            await pilot.pause()
+            self.assertIsInstance(app.screen, MainScreen)
+            actions = app.screen.query_one("#main-actions")
+            self.assertLessEqual(actions.region.y + actions.region.height, 16)
+
+            await pilot.press("s")
+            await pilot.pause()
+            dialog = app.screen.query_one(".dialog")
+            scroll = app.screen.query_one("#preview-scroll")
+            buttons = app.screen.query_one(".dialog-actions")
+            self.assertLessEqual(
+                scroll.region.y + scroll.region.height,
+                dialog.region.y + dialog.region.height,
+            )
+            self.assertLessEqual(
+                buttons.region.y + buttons.region.height,
+                dialog.region.y + dialog.region.height,
+            )
+            await pilot.press("escape")
+            await pilot.pause()
+
+            app._ask_offer(
+                {
+                    "transfer_id": "t1",
+                    "peer_device_id": "peer-1",
+                    "root_name": "Big",
+                    "directory_count": 1,
+                    "files": [
+                        {
+                            "name": "f{}.bin".format(i),
+                            "relative_path": "Big/f{}.bin".format(i),
+                            "size": 1,
+                        }
+                        for i in range(200)
+                    ],
+                }
+            )
+            await pilot.pause()
+            dialog = app.screen.query_one(".offer-dialog")
+            buttons = app.screen.query_one(".offer-actions")
+            scroll = app.screen.query_one("#offer-scroll")
+            self.assertLessEqual(
+                buttons.region.y + buttons.region.height,
+                dialog.region.y + dialog.region.height,
+            )
+            self.assertLessEqual(
+                scroll.region.y + scroll.region.height,
+                dialog.region.y + dialog.region.height,
+            )
+            await pilot.press("n")
+            await pilot.pause()
 
 
 if __name__ == "__main__":

@@ -853,6 +853,18 @@ class IntegrationTestCase(unittest.TestCase):
             first_payload,
         )
 
+    def test_sender_cancel_mid_transfer_cancels_both_sides(self):
+        a, b = self.start_nodes("a", "b")
+        first = self.write_file("first.txt", b"first payload")
+        second = self.write_file("second.bin", bytes(range(256)) * 65536)
+        transfer_id = self.begin_transfer(a, b, [first, second])
+
+        self.wait_file_state(b, transfer_id, 0, FileState.Completed)
+        self.assertTrue(a.app.cancel_transfer())
+        self.wait_session_state(a, transfer_id, SessionState.Cancelled)
+        self.wait_session_state(b, transfer_id, SessionState.Cancelled)
+        self.assertEqual(list(b.receive_dir.rglob("*.part")), [])
+
     def test_integration_cancel_multi_file(self):
         a, b = self.start_nodes("a", "b")
         first = self.write_file("one.txt", b"one")

@@ -57,7 +57,7 @@ CLI menyediakan `send <peer-index> <path|folder> [path...]`, `send <peer-index> 
 
 1. Event `offer_received` membawa `transfer_id`, `peer_device_id`, `root_name`, `directory_count`, dan `files` (daftar dict dengan `file_id`, `name`, `size`, `sha256`, dan `relative_path` bila path relatif berbeda dari nama).
 2. UI memanggil `accept_transfer()` atau `reject_transfer()`.
-3. Ada batas waktu `Application.APPROVAL_TIMEOUT`, yaitu 15 detik. Jika tidak ada keputusan sampai batas itu, offer dianggap ditolak.
+3. Ada batas waktu `Application.APPROVAL_TIMEOUT`, yaitu 300 detik. Jika tidak ada keputusan sampai batas itu, offer dianggap ditolak.
 4. `accept_transfer()` dan `reject_transfer()` mengembalikan `False` jika tidak ada offer yang menunggu.
 
 Untuk offer folder, file disimpan di `<receive_dir>/<tanggal-jam>/<root_name>/<relative_path>`. Direktori kosong dari `directories` dibuat setelah approval dan sebelum `ACCEPT`. Offer dengan `files` kosong tetap sah selama `root_name` ada; sesi seperti ini langsung mencapai `Completed` setelah diterima.
@@ -180,7 +180,7 @@ app.accept_transfer()
 app.reject_transfer()
 ```
 
-Jika lewat 15 detik, offer ditolak otomatis oleh `Application`.
+Jika lewat 300 detik, offer ditolak otomatis oleh `Application`.
 
 ### Status dan progress
 
@@ -291,7 +291,7 @@ Skema lengkap dan aturan kolom ada di `docs/storage-contract.md`. Dokumen ini ti
 
 ### Checkpoint dan resume
 
-- File sementara penerima: `<receive_dir>/<tanggal_jam>/<file_id>.part`; folder sesi juga berisi `<transfer-id>.txt` sebagai metadata.
+- File sementara penerima: `<receive_dir>/<DD-MM-YYYY>/<file_id>.part`; folder sesi juga berisi `<transfer-id>.txt` sebagai metadata.
 - `PartFileWriter.open(path, *, expected_size, storage, file_id, now_ns=time.time_ns)` membaca checkpoint terakhir, memotong byte di atas checkpoint, dan menolak jika file lebih pendek dari checkpoint.
 - `write_chunk(offset, payload)` menulis payload, `flush`, `fsync`, lalu memanggil `update_file_checkpoint` dengan `expected_previous_offset_bytes=offset`. ACK dikirim setelah checkpoint commit.
 - Resume dinegosiasikan dengan `RESUME`, `RESUME_ACCEPT`, dan `RESUME_REJECT`; receiver mengirim `receiver_offset` dan `expected_sha256`. Timeout ada di `src/network/protocol.py` (`RESUME_TIMEOUT = 20`).
@@ -445,9 +445,9 @@ finally:
 - Folder dengan `files` kosong tetap menghasilkan OFFER selama `root_name` ada. Receiver membuat root dan direktori kosong, lalu sesi mencapai `Completed`.
 - `.part` tetap datar di `session_dir` dengan nama `<file_id>.part`; file final berada di subfolder `root_name/relative_path`.
 - Scanner melewati symlink dan menghitungnya di `skipped_symlinks`; preview dan pengiriman melakukan scan terpisah.
-- Approval offer kedaluwarsa setelah 15 detik.
+- Approval offer kedaluwarsa setelah 300 detik.
 - Nama file yang bentrok selalu ditangani dengan `rename` di `Application`.
-- Direktori penerima default `DIRECTP2P_RECEIVE_DIR` atau `~/Downloads/DirectP2P`; setiap transfer mendapat subfolder `<tanggal_jam>` berisi `<transfer-id>.txt` dan file terima.
+- Direktori penerima default `DIRECTP2P_RECEIVE_DIR` atau `~/Downloads/DirectP2P`; setiap transfer mendapat subfolder `<DD-MM-YYYY>` berisi `<transfer-id>.txt` dan file terima.
 - Peer dianggap offline setelah 15 detik tanpa announce dan dihapus setelah 120 detik.
 - `resume_transfer` membaca koneksi Storage panjang yang dibuat di `start()`, jadi panggil dari thread yang sama dengan pemanggil `start()`.
 - `get_transfer_status`, `get_transfer_history`, `get_resumable_sessions`, `retry_file`, dan `skip_file` membuka koneksi singkat per panggilan.

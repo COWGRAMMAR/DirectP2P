@@ -1,3 +1,4 @@
+import select
 import socket
 import time
 import uuid
@@ -34,7 +35,7 @@ from src.transfer.state import (
 )
 
 TCP_CONNECT_TIMEOUT = 20
-OFFER_TIMEOUT = 20
+OFFER_TIMEOUT = 330
 # Must exceed worst-case fsync plus checkpoint commit on the receiver; the ACK
 # is sent only after both finish.
 ACK_TIMEOUT = 20
@@ -122,6 +123,7 @@ class Sender:
         now_ns=time.time_ns,
         connect=None,
         chunk_size=CHUNK_SIZE,
+        cancel_event=None,
     ):
         if (
             not isinstance(chunk_size, int)
@@ -134,6 +136,55 @@ class Sender:
         self._now_ns = now_ns
         self._connect = connect or socket.create_connection
         self._chunk_size = chunk_size
+        self._cancel_event = cancel_event
+
+    def _is_cancelled(self):
+        return self._cancel_event is not None and self._cancel_event.is_set()
+
+    def _check_cancel(self, transfer_id, conn=None):
+        if not self._is_cancelled():
+            return
+        if conn is not None:
+            try:
+                send_message(
+                    conn,
+                    {
+                        "type": "CANCEL",
+                        "protocol_version": PROTOCOL_VERSION,
+                        "transfer_id": transfer_id,
+                    },
+                )
+            except Exception:
+                pass
+        self._cancel_session(transfer_id)
+        raise SenderCancelled(transfer_id)
+
+    def _recv_with_cancel(self, conn, transfer_id, timeout):
+        if self._cancel_event is None:
+            conn.settimeout(timeout)
+            return recv_message(conn)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            self._check_cancel(transfer_id, conn)
+            if deadline is None:
+                wait = 0.1
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise socket.timeout("timed out")
+                wait = min(0.1, remaining)
+            try:
+                readable, _, _ = select.select([conn], [], [], wait)
+            except (OSError, ValueError):
+                conn.settimeout(deadline - time.monotonic() if deadline else None)
+                return recv_message(conn)
+            if not readable:
+                continue
+            if deadline is None:
+                conn.settimeout(None)
+            else:
+                conn.settimeout(max(deadline - time.monotonic(), 0.001))
+            return recv_message(conn)
 
     def _file_state(self, file_id):
         return self._storage.get_transfer_file(file_id).file_state
@@ -215,19 +266,28 @@ class Sender:
                     if record.file_state == FileState.Completed
                 )
                 return SendResult(transfer_id, completed)
+        self._check_cancel(transfer_id)
         conn = None
         try:
             try:
                 conn = self._connect((host, port), TCP_CONNECT_TIMEOUT)
             except OSError:
+                if self._is_cancelled():
+                    self._cancel_session(transfer_id)
+                    raise SenderCancelled(transfer_id)
                 self._mark_session_failed(transfer_id)
                 raise
 
+            self._check_cancel(transfer_id, conn)
             send_message(conn, offer)
-            conn.settimeout(OFFER_TIMEOUT)
             try:
-                response, _ = recv_message(conn)
+                response, _ = self._recv_with_cancel(
+                    conn, transfer_id, OFFER_TIMEOUT
+                )
             except OSError:
+                if self._is_cancelled():
+                    self._cancel_session(transfer_id)
+                    raise SenderCancelled(transfer_id)
                 self._mark_offer_interrupted(transfer_id, files)
                 raise
             self._handle_offer_response(
@@ -239,6 +299,7 @@ class Sender:
                 if self._file_state(outgoing.file_id) == FileState.Completed:
                     completed.append(outgoing.file_id)
                     continue
+                self._check_cancel(transfer_id, conn)
                 outcome = self._send_file(
                     conn, transfer_id, outgoing, resume=resume is not None
                 )
@@ -248,6 +309,13 @@ class Sender:
                     completed.append(outgoing.file_id)
             self._complete_session(transfer_id)
             return SendResult(transfer_id, tuple(completed))
+        except SenderCancelled:
+            raise
+        except Exception:
+            if self._is_cancelled():
+                self._cancel_session(transfer_id)
+                raise SenderCancelled(transfer_id)
+            raise
         finally:
             if conn is not None:
                 try:
@@ -536,6 +604,7 @@ class Sender:
         file_id = outgoing.file_id
         offset = start_offset
         while offset < outgoing.size:
+            self._check_cancel(transfer_id, conn)
             payload = read_chunk(outgoing.path, offset, self._chunk_size)
             send_message(
                 conn,
@@ -549,8 +618,7 @@ class Sender:
                 },
                 payload,
             )
-            conn.settimeout(ACK_TIMEOUT)
-            ack, _ = recv_message(conn)
+            ack, _ = self._recv_with_cancel(conn, transfer_id, ACK_TIMEOUT)
             if self._require_ack(ack, transfer_id, file_id, offset) == "pause":
                 offset = self._pause_ack(
                     conn, transfer_id, outgoing, offset + len(payload)
@@ -567,8 +635,7 @@ class Sender:
                 "file_id": file_id,
             },
         )
-        conn.settimeout(COMPLETE_TIMEOUT)
-        reply, _ = recv_message(conn)
+        reply, _ = self._recv_with_cancel(conn, transfer_id, COMPLETE_TIMEOUT)
         kind = reply.get("type")
         if kind == "CANCEL":
             if reply.get("transfer_id") != transfer_id:
@@ -607,7 +674,8 @@ class Sender:
         self._mark_file_failed(transfer_id, file_id, reason)
         conn.settimeout(None)
         while True:
-            header, _ = recv_message(conn)
+            self._check_cancel(transfer_id, conn)
+            header, _ = self._recv_with_cancel(conn, transfer_id, None)
             kind = header.get("type")
             if kind == "CANCEL":
                 if header.get("transfer_id") != transfer_id:

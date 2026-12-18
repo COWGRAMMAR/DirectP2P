@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from src.default_paths import default_receive_dir
 from src.network.discovery import DiscoveryService
 from src.network.listener import PortUnavailable, TcpListener
 from src.network.protocol import (
@@ -72,7 +73,7 @@ def _is_within_any(path, roots):
 
 
 class Application:
-    APPROVAL_TIMEOUT = 15
+    APPROVAL_TIMEOUT = 300
     POLL_INTERVAL = 1.0
 
     def __init__(
@@ -108,6 +109,7 @@ class Application:
         self._active_conn = None
         self._active_transfer_id = None
         self._outgoing_socket = None
+        self._outgoing_cancel = None
         self._pending = None
         self._pending_conflict = None
         self._control = None
@@ -139,7 +141,7 @@ class Application:
         override = os.environ.get("DIRECTP2P_RECEIVE_DIR")
         if override:
             return override
-        return str(Path.home() / "Downloads" / "DirectP2P")
+        return str(default_receive_dir())
 
     def start(self):
         with self._lock:
@@ -259,6 +261,7 @@ class Application:
             self._active_conn = None
             self._active_transfer_id = None
             self._outgoing_socket = None
+            self._outgoing_cancel = None
             self._active_direction = None
             self._pending = None
             self._pending_conflict = None
@@ -470,6 +473,7 @@ class Application:
             "skipped_symlinks": scan.skipped_symlinks,
             "header_bytes": header_size(header),
             "limit_bytes": MAX_HEADER,
+            "files": [entry.relative_path for entry in scan.files],
         }
 
     @staticmethod
@@ -592,6 +596,7 @@ class Application:
         folder_root=None,
     ):
         with self._lock:
+            cancel_event = self._outgoing_cancel
             self._active_transfer_id = (
                 resume.transfer.transfer_id if resume is not None else None
             )
@@ -604,7 +609,12 @@ class Application:
         folder = None
         try:
             storage = open_storage(self._db_path)
-            sender = Sender(storage, device_id=self._device_id, connect=self._connect)
+            sender = Sender(
+                storage,
+                device_id=self._device_id,
+                connect=self._connect,
+                cancel_event=cancel_event,
+            )
 
             if folder_root is not None:
                 try:
@@ -684,6 +694,8 @@ class Application:
                     pass
             with self._lock:
                 self._outgoing_socket = None
+                if self._outgoing_cancel is cancel_event:
+                    self._outgoing_cancel = None
             self._release("outgoing")
             self._emit(
                 "transfer_finished",
@@ -913,22 +925,31 @@ class Application:
 
     def cancel_transfer(self):
         with self._lock:
-            if self._active_direction is None or self._active_direction != "incoming":
-                return False
+            direction = self._active_direction
             pending = self._pending
             control = self._control
+            outgoing_cancel = self._outgoing_cancel
+        if direction is None:
+            return False
+        if direction == "incoming":
             if pending is not None:
                 pending["decision"] = False
                 pending["event"].set()
                 return True
-        if control is None:
-            return False
-        control["cancel_event"].set()
-        decision = control.get("decision")
-        if decision is not None:
-            decision["value"] = "cancel"
-            decision["event"].set()
-        return True
+            if control is None:
+                return False
+            control["cancel_event"].set()
+            decision = control.get("decision")
+            if decision is not None:
+                decision["value"] = "cancel"
+                decision["event"].set()
+            return True
+        if direction == "outgoing":
+            if outgoing_cancel is None:
+                return False
+            outgoing_cancel.set()
+            return True
+        return False
 
     def retry_file(self):
         return self._request_decision("retry")
@@ -1065,6 +1086,8 @@ class Application:
             if self._active_direction is not None:
                 return False
             self._active_direction = direction
+            if direction == "outgoing":
+                self._outgoing_cancel = threading.Event()
             return True
 
     def _release(self, direction):
@@ -1073,6 +1096,7 @@ class Application:
                 self._active_direction = None
             if self._active_direction is None:
                 self._control = None
+                self._outgoing_cancel = None
 
     def _poll_loop(self):
         storage = None

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from src.default_paths import default_receive_dir
 from src.file_integrity import sha256_file
 from src.network.protocol import (
     PROTOCOL_VERSION,
@@ -207,9 +208,7 @@ class Receiver:
             # Downloads is the expected save location on both Windows and Linux.
             configured = os.environ.get("DIRECTP2P_RECEIVE_DIR")
             base_dir = (
-                Path(configured)
-                if configured
-                else Path.home() / "Downloads" / "DirectP2P"
+                Path(configured) if configured else default_receive_dir()
             )
         self._base_dir = Path(base_dir)
         self._approve = approve or (lambda offer: False)
@@ -297,7 +296,7 @@ class Receiver:
 
     def _next_session_dir(self):
         stamp = datetime.fromtimestamp(self._now_ns() / 1_000_000_000).strftime(
-            "%Y-%m-%d_%H-%M-%S"
+            "%d-%m-%Y"
         )
         base = self._base_dir
         candidate = base / stamp
@@ -872,6 +871,12 @@ class Receiver:
                         raise ProtocolViolation("COMPLETE for a different file")
                     if writer.offset != f.size:
                         raise ProtocolViolation("COMPLETE before all bytes arrived")
+                    break
+
+                if kind == "CANCEL":
+                    if header.get("transfer_id") != transfer_id:
+                        raise ProtocolViolation("CANCEL for a different transfer")
+                    cancelled = True
                     break
 
                 if kind != "CHUNK":
