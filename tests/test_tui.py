@@ -161,6 +161,9 @@ class TuiSmokeTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.press("q")
                 await pilot.pause()
                 self.assertIsInstance(app.screen, QuitScreen)
+                dialog = app.screen.query_one(".quit-dialog")
+                self.assertLess(dialog.region.width, app.size.width - 10)
+                self.assertLess(dialog.region.height, app.size.height - 10)
                 exit_app.assert_not_called()
 
                 await pilot.press("n")
