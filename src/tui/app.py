@@ -16,11 +16,12 @@ from textual.widgets import (
     Header,
     Input,
     Label,
+    OptionList,
     RichLog,
-    Select,
     Static,
 )
 from textual.theme import BUILTIN_THEMES
+from textual.widgets._option_list import Option
 
 HELP = (
     "commands: help | devices | dest [path|--pick] | "
@@ -146,21 +147,32 @@ class ThemeScreen(ModalScreen[str | None]):
 
     def compose(self) -> ComposeResult:
         theme_names = list(BUILTIN_THEMES)
-        options = [(name.replace("-", " ").title(), name) for name in theme_names]
+        options = [
+            Option(name.replace("-", " ").title(), id=name) for name in theme_names
+        ]
         yield Vertical(
             Label("Theme"),
-            Select(options, value=self.current_theme, id="theme-select"),
+            OptionList(*options, id="theme-list"),
             Static(
-                "Change selection to preview. Enter keeps, Esc restores.",
+                "Move to preview. Enter keeps, Esc restores.",
                 id="theme-hint",
             ),
             classes="theme-dialog",
         )
 
-    def on_select_changed(self, event):
-        if event.select.id == "theme-select" and isinstance(event.value, str):
-            self.current_theme = event.value
-            self.app.theme = event.value
+    def on_mount(self):
+        names = list(BUILTIN_THEMES)
+        if self.current_theme in names:
+            self.query_one("#theme-list", OptionList).highlighted = names.index(
+                self.current_theme
+            )
+
+    def on_option_list_option_highlighted(self, event):
+        if event.option_list.id != "theme-list":
+            return
+        theme = str(event.option.id)
+        self.current_theme = theme
+        self.app.theme = theme
 
     def action_cancel(self):
         self.app.theme = self.original_theme
@@ -1228,12 +1240,13 @@ class DirectP2PApp(App):
         background: $surface;
     }
 
-    .theme-dialog Label, .theme-dialog Static, .theme-dialog Select {
+    .theme-dialog Label, .theme-dialog Static, .theme-dialog OptionList {
         width: 100%;
     }
 
-    #theme-select {
-        height: auto;
+    #theme-list {
+        height: 18;
+        max-height: 60%;
         margin: 1 0;
     }
 
