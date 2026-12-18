@@ -143,11 +143,11 @@ class QuitScreen(ModalScreen[bool]):
             Label("Exit DirectP2P?"),
             Static("Press y to exit or n to stay.", id="quit-message"),
             Horizontal(
-                Button("Exit", variant="error", id="confirm"),
+                Button("Exit", id="confirm"),
                 Button("Stay", id="cancel"),
-                classes="dialog-actions",
+                classes="quit-actions",
             ),
-            classes="dialog",
+            classes="quit-dialog",
         )
 
     def on_button_pressed(self, event):
@@ -1142,6 +1142,45 @@ class DirectP2PApp(App):
 
     .dialog Label, .dialog Static, .dialog Input, .offer-dialog Label {
         width: 100%;
+    }
+
+    .quit-dialog {
+        width: 48;
+        height: auto;
+        max-width: 80%;
+        border: round $surface-lighten-3;
+        padding: 1 2;
+        background: $surface;
+    }
+
+    .quit-dialog Label, .quit-dialog Static {
+        width: 100%;
+    }
+
+    .quit-actions {
+        width: 100%;
+        height: auto;
+        margin-top: 1;
+    }
+
+    .quit-actions Button {
+        width: 1fr;
+        max-width: 20;
+        min-width: 12;
+        height: 3;
+        border: round $surface-lighten-3;
+        background: $surface-lighten-2;
+        color: $text;
+        text-style: none;
+        margin-right: 1;
+    }
+
+    .quit-actions Button:focus {
+        background-tint: white 10%;
+    }
+
+    .quit-actions #confirm {
+        color: $error;
     }
 
     .dialog-actions, .offer-actions {
