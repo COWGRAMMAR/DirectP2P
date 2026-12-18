@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from textual.widgets import Input, Static
+from textual.widgets import Input, Select, Static
 
 from src.tui.app import (
     DeviceListScreen,
@@ -14,6 +14,7 @@ from src.tui.app import (
     MainScreen,
     QuitScreen,
     SendScreen,
+    ThemeScreen,
 )
 
 
@@ -151,6 +152,31 @@ class TuiSmokeTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(app.screen, DeviceListScreen)
             table = app.screen.query_one("#peers")
             self.assertEqual(table.row_count, 1)
+
+    async def test_theme_selector_previews_and_restores(self):
+        fake = FakeApplication()
+        fake.devices = [_peer()]
+        app = DirectP2PApp(fake)
+        async with app.run_test() as pilot:
+            original = app.theme
+            await pilot.press("ctrl+t")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, ThemeScreen)
+            select = app.screen.query_one("#theme-select", Select)
+            select.value = "nord"
+            await pilot.pause()
+            self.assertEqual(app.theme, "nord")
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertEqual(app.theme, original)
+
+            await pilot.press("ctrl+t")
+            await pilot.pause()
+            app.screen.query_one("#theme-select", Select).value = "gruvbox"
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertEqual(app.theme, "gruvbox")
 
     async def test_q_requires_confirmation_before_exit(self):
         fake = FakeApplication()

@@ -17,15 +17,17 @@ from textual.widgets import (
     Input,
     Label,
     RichLog,
+    Select,
     Static,
 )
+from textual.theme import BUILTIN_THEMES
 
 HELP = (
     "commands: help | devices | dest [path|--pick] | "
     "send <path|folder> [path...] | send --pick | send --pick-folder | "
     "accept | reject | conflict <overwrite|rename|skip> | cancel | pause | "
     "retry | skip | resume <transfer-id> [file-id] | pending | status | "
-    "history [n] | back | quit"
+    "history [n] | theme | back | quit"
 )
 
 STATE_STYLE = {
@@ -129,6 +131,43 @@ class OfferScreen(ModalScreen[bool]):
 
     def action_reject(self):
         self.dismiss(False)
+
+
+class ThemeScreen(ModalScreen[str | None]):
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel"),
+        Binding("enter", "apply", "Apply"),
+    ]
+
+    def __init__(self, current_theme, original_theme):
+        super().__init__()
+        self.current_theme = current_theme
+        self.original_theme = original_theme
+
+    def compose(self) -> ComposeResult:
+        theme_names = list(BUILTIN_THEMES)
+        options = [(name.replace("-", " ").title(), name) for name in theme_names]
+        yield Vertical(
+            Label("Theme"),
+            Select(options, value=self.current_theme, id="theme-select"),
+            Static(
+                "Change selection to preview. Enter keeps, Esc restores.",
+                id="theme-hint",
+            ),
+            classes="theme-dialog",
+        )
+
+    def on_select_changed(self, event):
+        if event.select.id == "theme-select" and isinstance(event.value, str):
+            self.current_theme = event.value
+            self.app.theme = event.value
+
+    def action_cancel(self):
+        self.app.theme = self.original_theme
+        self.dismiss(None)
+
+    def action_apply(self):
+        self.dismiss(self.current_theme)
 
 
 class QuitScreen(ModalScreen[bool]):
@@ -825,6 +864,8 @@ class MainScreen(Screen):
                 self._command_status()
             elif command == "history":
                 self.action_history()
+            elif command == "theme":
+                self.app.push_screen(ThemeScreen(self.app.theme, self.app.theme))
             elif command == "back":
                 self.action_back()
             elif command == "quit":
@@ -1015,7 +1056,10 @@ class MainScreen(Screen):
 
 class DirectP2PApp(App):
     TITLE = "DirectP2P"
-    BINDINGS = [Binding("q", "quit_app", "Quit")]
+    BINDINGS = [
+        Binding("q", "quit_app", "Quit"),
+        Binding("ctrl+t", "theme", "Theme"),
+    ]
 
     DEFAULT_CSS = """
     Screen {
@@ -1173,6 +1217,24 @@ class DirectP2PApp(App):
         color: $text;
         text-style: none;
         margin-right: 1;
+    }
+
+    .theme-dialog {
+        width: 56;
+        height: auto;
+        max-width: 80%;
+        border: round $surface-lighten-3;
+        padding: 1 2;
+        background: $surface;
+    }
+
+    .theme-dialog Label, .theme-dialog Static, .theme-dialog Select {
+        width: 100%;
+    }
+
+    #theme-select {
+        height: auto;
+        margin: 1 0;
     }
 
     .quit-actions Button:focus {
@@ -1387,6 +1449,9 @@ class DirectP2PApp(App):
     def on_quit_confirmed(self, confirmed):
         if confirmed:
             self.exit()
+
+    def action_theme(self):
+        self.push_screen(ThemeScreen(self.theme, self.theme))
 
     def action_quit_app(self):
         self.push_screen(QuitScreen(), self.on_quit_confirmed)
