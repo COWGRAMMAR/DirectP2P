@@ -5,7 +5,8 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from textual.widgets import Input, Select, Static
+from textual.theme import BUILTIN_THEMES
+from textual.widgets import Input, OptionList, Static
 
 from src.tui.app import (
     DeviceListScreen,
@@ -162,8 +163,9 @@ class TuiSmokeTests(unittest.IsolatedAsyncioTestCase):
             await pilot.press("ctrl+t")
             await pilot.pause()
             self.assertIsInstance(app.screen, ThemeScreen)
-            select = app.screen.query_one("#theme-select", Select)
-            select.value = "nord"
+            names = list(BUILTIN_THEMES)
+            option_list = app.screen.query_one("#theme-list", OptionList)
+            option_list.highlighted = names.index("nord")
             await pilot.pause()
             self.assertEqual(app.theme, "nord")
             await pilot.press("escape")
@@ -172,7 +174,9 @@ class TuiSmokeTests(unittest.IsolatedAsyncioTestCase):
 
             await pilot.press("ctrl+t")
             await pilot.pause()
-            app.screen.query_one("#theme-select", Select).value = "gruvbox"
+            app.screen.query_one("#theme-list", OptionList).highlighted = names.index(
+                "gruvbox"
+            )
             await pilot.pause()
             await pilot.press("enter")
             await pilot.pause()
