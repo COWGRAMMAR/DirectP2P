@@ -97,13 +97,13 @@ class OfferScreen(ModalScreen[bool]):
                     len(self.files), self.directory_count, _format_size(total)
                 ),
             ]
-            lines.extend(
-                "  " + (f.get("relative_path") or f.get("name", "?"))
-                for f in self.files
-            )
+            names = [f.get("relative_path") or f.get("name", "?") for f in self.files]
         else:
             lines = ["{} file(s):".format(len(self.files))]
-            lines.extend("  " + f.get("name", "?") for f in self.files)
+            names = [f.get("name", "?") for f in self.files]
+        lines.extend("  " + name for name in names[:20])
+        if len(names) > 20:
+            lines.append("  ... and {} more".format(len(names) - 20))
         yield Vertical(
             Label("Incoming transfer from {}".format(self.peer_device_id)),
             Horizontal(
@@ -144,9 +144,7 @@ class ConflictScreen(ModalScreen[str]):
             Label("Name conflict"),
             VerticalScroll(
                 Static(
-                    "{} already exists at\n{}".format(
-                        self.file_name, self.destination
-                    ),
+                    "{} already exists at\n{}".format(self.file_name, self.destination),
                     id="conflict-message",
                 ),
                 id="conflict-scroll",
@@ -300,9 +298,7 @@ class SendScreen(ModalScreen[list]):
         raw = event.value
         if self._picked is not None and raw == self._picked_text:
             return
-        candidates = [
-            p.strip() for p in raw.replace("\n", ";").split(";") if p.strip()
-        ]
+        candidates = [p.strip() for p in raw.replace("\n", ";").split(";") if p.strip()]
         if candidates and all(os.path.exists(p) for p in candidates):
             self._start_preview(candidates)
 

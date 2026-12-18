@@ -1594,11 +1594,18 @@ class ApplicationTestCase(unittest.TestCase):
         self.assertTrue(self.app.cancel_transfer())
         self.assertTrue(control["cancel_event"].is_set())
 
-    def test_cancel_outgoing_returns_false(self):
+    def test_cancel_outgoing_returns_false_without_event(self):
         control = self._make_control()
         self.app._active_direction = "outgoing"
         self.assertFalse(self.app.cancel_transfer())
         self.assertFalse(control["cancel_event"].is_set())
+
+    def test_cancel_outgoing_sets_cancel_event(self):
+        cancel_event = threading.Event()
+        self.app._active_direction = "outgoing"
+        self.app._outgoing_cancel = cancel_event
+        self.assertTrue(self.app.cancel_transfer())
+        self.assertTrue(cancel_event.is_set())
 
     def test_cancel_without_active_transfer_returns_false(self):
         self.assertFalse(self.app.cancel_transfer())

@@ -301,7 +301,11 @@ class TuiSmokeTests(unittest.IsolatedAsyncioTestCase):
                     "root_name": "Big",
                     "directory_count": 1,
                     "files": [
-                        {"name": "f{}.bin".format(i), "relative_path": "Big/f{}.bin".format(i), "size": 1}
+                        {
+                            "name": "f{}.bin".format(i),
+                            "relative_path": "Big/f{}.bin".format(i),
+                            "size": 1,
+                        }
                         for i in range(200)
                     ],
                 }
@@ -691,15 +695,12 @@ class TuiFolderTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Folder: Empty", summary)
             self.assertIn("0 file(s), 2 directory(es)", summary)
 
-
     async def test_conflict_screen_mounts_and_scrolls_long_path(self):
         fake = FakeApplication()
         app = DirectP2PApp(fake)
         async with app.run_test(size=(50, 16)) as pilot:
             await pilot.pause()
-            app._ask_conflict(
-                {"name": "a" * 80, "destination": "C:/" + "folder/" * 20}
-            )
+            app._ask_conflict({"name": "a" * 80, "destination": "C:/" + "folder/" * 20})
             await pilot.pause()
             self.assertEqual(app.screen.file_name, "a" * 80)
             scroll = app.screen.query_one("#conflict-scroll")
@@ -770,6 +771,10 @@ class TuiFolderTests(unittest.IsolatedAsyncioTestCase):
                 }
             )
             await pilot.pause()
+            summary = str(app.screen.query_one("#offer-summary").content)
+            self.assertIn("200 file(s)", summary)
+            self.assertIn("... and 180 more", summary)
+            self.assertNotIn("Big/f199.bin", summary)
             dialog = app.screen.query_one(".offer-dialog")
             buttons = app.screen.query_one(".offer-actions")
             scroll = app.screen.query_one("#offer-scroll")
