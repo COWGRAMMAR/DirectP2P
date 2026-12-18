@@ -93,7 +93,7 @@ python -m src.main --tui    # TUI
 python -m unittest discover -s tests
 ```
 
-File masuk disimpan ke `~/Downloads/DirectP2P/<tanggal_jam>/`. Di dalam folder itu ada file `<transfer-id>.txt` berisi metadata transfer. Folder tujuan bisa diganti saat runtime dengan perintah `dest <path>` atau `dest --pick`.
+File masuk disimpan ke `~/Downloads/DirectP2P/<DD-MM-YYYY>/`. Di dalam folder itu ada file `<transfer-id>.txt` berisi metadata transfer. Folder tujuan bisa diganti saat runtime dengan perintah `dest <path>` atau `dest --pick`.
 
 Variabel lingkungan yang relevan:
 

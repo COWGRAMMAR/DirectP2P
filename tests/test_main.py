@@ -37,6 +37,7 @@ class FakeApp:
     def __init__(self, devices=None):
         self.devices = devices or []
         self.sent = []
+        self.sent_folders = []
         self.history_limits = []
         self.accepted = 0
         self.rejected = 0
@@ -48,6 +49,12 @@ class FakeApp:
 
     def send_files(self, device_id, paths):
         self.sent.append((device_id, list(paths)))
+
+    def send_paths(self, device_id, paths):
+        self.sent.append((device_id, list(paths)))
+
+    def send_folder(self, device_id, root):
+        self.sent_folders.append((device_id, root))
 
     def accept_transfer(self):
         self.accepted += 1
@@ -161,6 +168,23 @@ class CliTests(unittest.TestCase):
         run_script(app, 'send 1 "C:\\my folder\\payload.txt"\nquit\n')
         self.assertEqual(app.sent, [("peer-1", ["C:\\my folder\\payload.txt"])])
 
+    def test_send_directory_uses_send_folder(self):
+        app = FakeApp([self.device])
+        output = run_script(app, 'send 1 "{}"\nquit\n'.format(self._tmp.name))
+        self.assertIn("sending folder", output)
+        self.assertEqual(app.sent_folders, [("peer-1", self._tmp.name)])
+        self.assertEqual(app.sent, [])
+
+    def test_send_mixed_files_and_folder_rejected(self):
+        app = FakeApp([self.device])
+        output = run_script(
+            app,
+            'send 1 "{}" "{}"\nquit\n'.format(self.path, self._tmp.name),
+        )
+        self.assertIn("not both", output)
+        self.assertEqual(app.sent, [])
+        self.assertEqual(app.sent_folders, [])
+
     def test_unknown_command_keeps_running(self):
         app = FakeApp()
         output = run_script(app, "nonsense\nquit\n")
@@ -185,10 +209,49 @@ class CliTests(unittest.TestCase):
         def busy(device_id, paths):
             raise BusyError("busy for test")
 
-        app.send_files = busy
+        app.send_paths = busy
         output = run_script(app, 'send 1 "{}"\nquit\n'.format(self.path))
         self.assertIn("busy for test", output)
         self.assertTrue(app.shutdown_called)
+
+    def test_send_routes_through_send_paths(self):
+        app = FakeApp([self.device])
+
+        def forbidden(device_id, paths):
+            raise AssertionError("send_files called directly")
+
+        app.send_files = forbidden
+        output = run_script(app, 'send 1 "{}"\nquit\n'.format(self.path))
+        self.assertIn("sending 1 file(s)", output)
+        self.assertEqual(app.sent, [("peer-1", [self.path])])
+
+    def test_sendfolder_path_calls_send_paths(self):
+        app = FakeApp([self.device])
+        output = run_script(app, 'sendfolder 1 "{}"\nquit\n'.format(self._tmp.name))
+        self.assertIn("sending folder", output)
+        self.assertEqual(app.sent, [("peer-1", [self._tmp.name])])
+
+    def test_sendfolder_pick_cancelled(self):
+        app = FakeApp([self.device])
+        with patch("src.picker.pick_directory", return_value=None) as picker:
+            output = run_script(app, "sendfolder 1 --pick\nquit\n")
+        self.assertIn("no folder selected", output)
+        self.assertEqual(app.sent, [])
+        picker.assert_called_once_with(title="Select source folder")
+
+    def test_sendfolder_pick_error(self):
+        app = FakeApp([self.device])
+        with patch("src.picker.pick_directory", side_effect=RuntimeError("no display")):
+            output = run_script(app, "sendfolder 1 --pick\nquit\n")
+        self.assertIn("folder picker unavailable: no display", output)
+        self.assertNotIn("Traceback", output)
+        self.assertEqual(app.sent, [])
+
+    def test_sendfolder_bad_index(self):
+        app = FakeApp([self.device])
+        output = run_script(app, 'sendfolder 5 "{}"\nquit\n'.format(self._tmp.name))
+        self.assertIn("no peer at index 5", output)
+        self.assertEqual(app.sent, [])
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 ## 📚 Dokumentasi
 
-Mode menjalankan aplikasi: `python -m src.main` untuk TUI (default), dan `python -m src.main --cli` untuk CLI interaktif. File masuk disimpan ke `~/Downloads/DirectP2P/<tanggal_jam>/` dan folder tujuan bisa diganti dengan perintah `dest`.
+Mode menjalankan aplikasi: `python -m src.main` untuk TUI (default), dan `python -m src.main --cli` untuk CLI interaktif. File masuk disimpan ke `~/Downloads/DirectP2P/<DD-MM-YYYY>/` dan folder tujuan bisa diganti lewat perintah `dest`.
 
 | Dokumen | Tujuan |
 | ---------- | --------- |

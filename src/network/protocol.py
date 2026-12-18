@@ -77,7 +77,7 @@ def _uuid(value):
 
 
 def _validate_files(files):
-    if not isinstance(files, list) or not files:
+    if not isinstance(files, list):
         raise ProtocolError("invalid files")
     for item in files:
         if not isinstance(item, dict):
@@ -91,6 +91,10 @@ def _validate_files(files):
             raise ProtocolError("invalid file name")
         if not isinstance(item["sha256"], str) or len(item["sha256"]) != 64:
             raise ProtocolError("invalid file hash")
+        if "relative_path" in item and (
+            not isinstance(item["relative_path"], str) or not item["relative_path"]
+        ):
+            raise ProtocolError("invalid relative_path")
 
 
 def validate(header):
@@ -129,6 +133,18 @@ def validate(header):
         raise ProtocolError("unknown file_failed reason")
     if kind == "OFFER":
         _validate_files(header["files"])
+        if "root_name" in header and (
+            not isinstance(header["root_name"], str) or not header["root_name"]
+        ):
+            raise ProtocolError("invalid root_name")
+        if "directories" in header:
+            directories = header["directories"]
+            if not isinstance(directories, list) or not all(
+                isinstance(entry, str) and entry for entry in directories
+            ):
+                raise ProtocolError("invalid directories")
+        if not header["files"] and "root_name" not in header:
+            raise ProtocolError("invalid files")
 
 
 def recv_exact(sock, n):
@@ -141,6 +157,10 @@ def recv_exact(sock, n):
     return bytes(buf)
 
 
+def header_size(header):
+    return len(json.dumps(header, separators=(",", ":")).encode())
+
+
 def send_message(sock, header, payload=b""):
     validate(header)
     if header["type"] != "CHUNK" and payload:
@@ -148,7 +168,7 @@ def send_message(sock, header, payload=b""):
     if header["type"] == "CHUNK" and len(payload) != header["payload_size"]:
         raise ProtocolError("payload_size mismatch")
     raw = json.dumps(header, separators=(",", ":")).encode()
-    if len(raw) > MAX_HEADER:
+    if header_size(header) > MAX_HEADER:
         raise ProtocolError("header too large")
     sock.sendall(struct.pack(">I", len(raw)) + raw + payload)
 

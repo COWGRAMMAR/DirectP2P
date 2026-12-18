@@ -1,7 +1,8 @@
+import select
 import socket
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from src.file_integrity import (
@@ -13,9 +14,11 @@ from src.file_integrity import (
     validate_source,
 )
 from src.network.protocol import (
+    MAX_HEADER,
     PROTOCOL_VERSION,
     RESUME_TIMEOUT,
     ProtocolError,
+    header_size,
     recv_message,
     send_message,
 )
@@ -32,7 +35,7 @@ from src.transfer.state import (
 )
 
 TCP_CONNECT_TIMEOUT = 20
-OFFER_TIMEOUT = 20
+OFFER_TIMEOUT = 330
 # Must exceed worst-case fsync plus checkpoint commit on the receiver; the ACK
 # is sent only after both finish.
 ACK_TIMEOUT = 20
@@ -60,6 +63,19 @@ class SenderCancelled(SenderError):
         self.transfer_id = transfer_id
 
 
+class OfferTooLargeError(SenderError):
+    def __init__(self, actual_bytes, limit_bytes, file_count, directory_count):
+        super().__init__(
+            "offer header is {} bytes, limit is {} bytes ({} files, {} directories)".format(
+                actual_bytes, limit_bytes, file_count, directory_count
+            )
+        )
+        self.actual_bytes = actual_bytes
+        self.limit_bytes = limit_bytes
+        self.file_count = file_count
+        self.directory_count = directory_count
+
+
 @dataclass(frozen=True)
 class OutgoingFile:
     file_id: str
@@ -68,6 +84,7 @@ class OutgoingFile:
     size: int
     sha256: str
     mtime_ns: int
+    relative_path: str = None
 
 
 @dataclass(frozen=True)
@@ -106,6 +123,7 @@ class Sender:
         now_ns=time.time_ns,
         connect=None,
         chunk_size=CHUNK_SIZE,
+        cancel_event=None,
     ):
         if (
             not isinstance(chunk_size, int)
@@ -118,6 +136,55 @@ class Sender:
         self._now_ns = now_ns
         self._connect = connect or socket.create_connection
         self._chunk_size = chunk_size
+        self._cancel_event = cancel_event
+
+    def _is_cancelled(self):
+        return self._cancel_event is not None and self._cancel_event.is_set()
+
+    def _check_cancel(self, transfer_id, conn=None):
+        if not self._is_cancelled():
+            return
+        if conn is not None:
+            try:
+                send_message(
+                    conn,
+                    {
+                        "type": "CANCEL",
+                        "protocol_version": PROTOCOL_VERSION,
+                        "transfer_id": transfer_id,
+                    },
+                )
+            except Exception:
+                pass
+        self._cancel_session(transfer_id)
+        raise SenderCancelled(transfer_id)
+
+    def _recv_with_cancel(self, conn, transfer_id, timeout):
+        if self._cancel_event is None:
+            conn.settimeout(timeout)
+            return recv_message(conn)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            self._check_cancel(transfer_id, conn)
+            if deadline is None:
+                wait = 0.1
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise socket.timeout("timed out")
+                wait = min(0.1, remaining)
+            try:
+                readable, _, _ = select.select([conn], [], [], wait)
+            except (OSError, ValueError):
+                conn.settimeout(deadline - time.monotonic() if deadline else None)
+                return recv_message(conn)
+            if not readable:
+                continue
+            if deadline is None:
+                conn.settimeout(None)
+            else:
+                conn.settimeout(max(deadline - time.monotonic(), 0.001))
+            return recv_message(conn)
 
     def _file_state(self, file_id):
         return self._storage.get_transfer_file(file_id).file_state
@@ -141,11 +208,39 @@ class Sender:
         resume=None,
         receiver_device_name=None,
         on_session_started=None,
+        folder=None,
     ):
         if resume is None:
-            files = prepare_files(paths)
+            if folder is None:
+                files = prepare_files(paths)
+            else:
+                # An empty folder still produces a valid OFFER from root_name and directories.
+                scanned = (
+                    prepare_files([entry.path for entry in folder.files])
+                    if folder.files
+                    else []
+                )
+                files = [
+                    replace(outgoing, relative_path=entry.relative_path)
+                    for outgoing, entry in zip(scanned, folder.files)
+                ]
             transfer_id = str(uuid.uuid4())
             sender_device_id = self._device_id or self._storage.get_device_id()
+            offer = self._offer_header(
+                transfer_id,
+                sender_device_id,
+                receiver_device_id,
+                files,
+                folder,
+            )
+            size = header_size(offer)
+            if size > MAX_HEADER:
+                raise OfferTooLargeError(
+                    size,
+                    MAX_HEADER,
+                    len(files),
+                    folder.directory_count if folder is not None else 0,
+                )
             self._create_session(
                 transfer_id,
                 sender_device_id,
@@ -159,6 +254,9 @@ class Sender:
             files = self._resume_files(resume)
             transfer_id = resume.transfer.transfer_id
             sender_device_id = resume.transfer.local_device_id
+            offer = self._offer_header(
+                transfer_id, sender_device_id, receiver_device_id, files
+            )
             if on_session_started is not None:
                 on_session_started(transfer_id)
             if not files:
@@ -168,24 +266,28 @@ class Sender:
                     if record.file_state == FileState.Completed
                 )
                 return SendResult(transfer_id, completed)
+        self._check_cancel(transfer_id)
         conn = None
         try:
             try:
                 conn = self._connect((host, port), TCP_CONNECT_TIMEOUT)
             except OSError:
+                if self._is_cancelled():
+                    self._cancel_session(transfer_id)
+                    raise SenderCancelled(transfer_id)
                 self._mark_session_failed(transfer_id)
                 raise
 
-            send_message(
-                conn,
-                self._offer_header(
-                    transfer_id, sender_device_id, receiver_device_id, files
-                ),
-            )
-            conn.settimeout(OFFER_TIMEOUT)
+            self._check_cancel(transfer_id, conn)
+            send_message(conn, offer)
             try:
-                response, _ = recv_message(conn)
+                response, _ = self._recv_with_cancel(
+                    conn, transfer_id, OFFER_TIMEOUT
+                )
             except OSError:
+                if self._is_cancelled():
+                    self._cancel_session(transfer_id)
+                    raise SenderCancelled(transfer_id)
                 self._mark_offer_interrupted(transfer_id, files)
                 raise
             self._handle_offer_response(
@@ -197,6 +299,7 @@ class Sender:
                 if self._file_state(outgoing.file_id) == FileState.Completed:
                     completed.append(outgoing.file_id)
                     continue
+                self._check_cancel(transfer_id, conn)
                 outcome = self._send_file(
                     conn, transfer_id, outgoing, resume=resume is not None
                 )
@@ -206,6 +309,13 @@ class Sender:
                     completed.append(outgoing.file_id)
             self._complete_session(transfer_id)
             return SendResult(transfer_id, tuple(completed))
+        except SenderCancelled:
+            raise
+        except Exception:
+            if self._is_cancelled():
+                self._cancel_session(transfer_id)
+                raise SenderCancelled(transfer_id)
+            raise
         finally:
             if conn is not None:
                 try:
@@ -230,8 +340,10 @@ class Sender:
             )
         return files
 
-    def _offer_header(self, transfer_id, sender_device_id, receiver_device_id, files):
-        return {
+    def _offer_header(
+        self, transfer_id, sender_device_id, receiver_device_id, files, folder=None
+    ):
+        header = {
             "type": "OFFER",
             "protocol_version": PROTOCOL_VERSION,
             "transfer_id": transfer_id,
@@ -247,6 +359,12 @@ class Sender:
                 for f in files
             ],
         }
+        if folder is not None:
+            header["root_name"] = folder.root_name
+            header["directories"] = list(folder.directories)
+            for entry, outgoing in zip(header["files"], files):
+                entry["relative_path"] = outgoing.relative_path
+        return header
 
     def _create_session(
         self,
@@ -486,6 +604,7 @@ class Sender:
         file_id = outgoing.file_id
         offset = start_offset
         while offset < outgoing.size:
+            self._check_cancel(transfer_id, conn)
             payload = read_chunk(outgoing.path, offset, self._chunk_size)
             send_message(
                 conn,
@@ -499,8 +618,7 @@ class Sender:
                 },
                 payload,
             )
-            conn.settimeout(ACK_TIMEOUT)
-            ack, _ = recv_message(conn)
+            ack, _ = self._recv_with_cancel(conn, transfer_id, ACK_TIMEOUT)
             if self._require_ack(ack, transfer_id, file_id, offset) == "pause":
                 offset = self._pause_ack(
                     conn, transfer_id, outgoing, offset + len(payload)
@@ -517,8 +635,7 @@ class Sender:
                 "file_id": file_id,
             },
         )
-        conn.settimeout(COMPLETE_TIMEOUT)
-        reply, _ = recv_message(conn)
+        reply, _ = self._recv_with_cancel(conn, transfer_id, COMPLETE_TIMEOUT)
         kind = reply.get("type")
         if kind == "CANCEL":
             if reply.get("transfer_id") != transfer_id:
@@ -557,7 +674,8 @@ class Sender:
         self._mark_file_failed(transfer_id, file_id, reason)
         conn.settimeout(None)
         while True:
-            header, _ = recv_message(conn)
+            self._check_cancel(transfer_id, conn)
+            header, _ = self._recv_with_cancel(conn, transfer_id, None)
             kind = header.get("type")
             if kind == "CANCEL":
                 if header.get("transfer_id") != transfer_id:

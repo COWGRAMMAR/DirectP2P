@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import src.transfer.receiver as receiver_module
+import src.transfer.sender as sender_module
 from src.app import Application
 from src.file_integrity import sha256_file as real_sha256_file
 from src.network.discovery import (
@@ -221,6 +222,60 @@ class IntegrationTestCase(unittest.TestCase):
         for node in nodes:
             node.app.start()
         return nodes
+
+    @staticmethod
+    def tree(root):
+        root = Path(root)
+        return sorted(path.relative_to(root).as_posix() for path in root.rglob("*"))
+
+    def run_folder_transfer(self, sender, receiver, folder, timeout=15):
+        sender_events = self.events(sender)
+        receiver_events = self.events(receiver)
+        offers_before = len([e for e in receiver_events if e.kind == "offer_received"])
+        finished_before = len(
+            [e for e in sender_events if e.kind == "transfer_finished"]
+        )
+        sender.app.send_folder(self.device_id(receiver), str(folder))
+        self.assertTrue(
+            wait_until(
+                lambda: (
+                    len([e for e in receiver_events if e.kind == "offer_received"])
+                    > offers_before
+                ),
+                timeout,
+            )
+        )
+        offer = [e for e in receiver_events if e.kind == "offer_received"][-1]
+        self.assertTrue(receiver.app.accept_transfer())
+        self.assertTrue(
+            wait_until(
+                lambda: any(
+                    e.kind == "transfer_finished" and e.data["error"] is None
+                    for e in sender_events[finished_before:]
+                ),
+                timeout,
+            )
+        )
+        transfer_id = offer.data["transfer_id"]
+        self.wait_completed(receiver, transfer_id, timeout)
+        self.wait_completed(sender, transfer_id, timeout)
+        return transfer_id
+
+    def begin_folder_transfer(self, sender, receiver, folder):
+        receiver_id = self.link(sender, receiver)
+        offers_before = len([e for e in receiver.events if e.kind == "offer_received"])
+        sender.app.send_folder(receiver_id, str(folder))
+        self.assertTrue(
+            wait_until(
+                lambda: (
+                    len([e for e in receiver.events if e.kind == "offer_received"])
+                    > offers_before
+                )
+            )
+        )
+        offer = [e for e in receiver.events if e.kind == "offer_received"][-1]
+        self.assertTrue(receiver.app.accept_transfer())
+        return offer.data["transfer_id"]
 
     def begin_transfer(self, sender, receiver, paths):
         receiver_id = self.link(sender, receiver)
@@ -441,11 +496,159 @@ class IntegrationTestCase(unittest.TestCase):
         self.assertEqual(len(record.files), 3)
         for entry in record.files:
             self.assertEqual(entry.file_state, FileState.Completed)
-            self.assertTrue((self.session_dir(b, transfer_id) / entry.final_name).exists())
+            self.assertTrue(
+                (self.session_dir(b, transfer_id) / entry.final_name).exists()
+            )
             self.assertEqual(
                 (self.session_dir(b, transfer_id) / entry.final_name).read_bytes(),
                 payloads[entry.original_name],
             )
+
+    def test_send_folder_delivers_files_with_basename(self):
+        a, b = self.start_nodes("a", "b")
+        b_id = self.link(a, b)
+        folder = self.root / "sources" / "Project"
+        (folder / "nested").mkdir(parents=True)
+        (folder / "README.md").write_bytes(b"readme payload")
+        (folder / "nested" / "data.bin").write_bytes(b"nested payload")
+        (folder / "empty").mkdir()
+        a_events = self.events(a)
+        b_events = self.events(b)
+
+        a.app.send_folder(b_id, str(folder))
+        self.assertTrue(
+            wait_until(lambda: any(e.kind == "offer_received" for e in b_events))
+        )
+        offer = [e for e in b_events if e.kind == "offer_received"][-1]
+        self.assertEqual(
+            sorted(entry["name"] for entry in offer.data["files"]),
+            ["README.md", "data.bin"],
+        )
+        self.assertTrue(b.app.accept_transfer())
+        self.assertTrue(
+            wait_until(
+                lambda: any(
+                    e.kind == "transfer_finished" and e.data["error"] is None
+                    for e in a_events
+                )
+            )
+        )
+        transfer_id = offer.data["transfer_id"]
+        self.wait_completed(a, transfer_id)
+        self.wait_completed(b, transfer_id)
+
+        session = self.session_dir(b, transfer_id)
+        self.assertEqual(
+            (session / "Project" / "README.md").read_bytes(), b"readme payload"
+        )
+        self.assertEqual(
+            (session / "Project" / "nested" / "data.bin").read_bytes(),
+            b"nested payload",
+        )
+        self.assertTrue((session / "Project" / "empty").is_dir())
+
+    def test_send_folder_preserves_nested_tree_and_empty_directories(self):
+        a, b = self.start_nodes("a", "b")
+        self.link(a, b)
+        folder = self.root / "sources" / "Tree"
+        (folder / "nested" / "deep").mkdir(parents=True)
+        (folder / "empty").mkdir()
+        (folder / "nested" / "empty2").mkdir()
+        (folder / "top.txt").write_bytes(b"top")
+        (folder / "nested" / "deep" / "leaf.bin").write_bytes(b"leaf")
+
+        transfer_id = self.run_folder_transfer(a, b, folder)
+
+        destination = self.session_dir(b, transfer_id) / "Tree"
+        self.assertEqual(self.tree(destination), self.tree(folder))
+
+    def test_send_folder_same_basename_in_different_subdirectories(self):
+        a, b = self.start_nodes("a", "b")
+        self.link(a, b)
+        folder = self.root / "sources" / "Same"
+        (folder / "one").mkdir(parents=True)
+        (folder / "two").mkdir()
+        (folder / "one" / "data.txt").write_bytes(b"one")
+        (folder / "two" / "data.txt").write_bytes(b"two")
+
+        transfer_id = self.run_folder_transfer(a, b, folder)
+
+        destination = self.session_dir(b, transfer_id) / "Same"
+        self.assertEqual((destination / "one" / "data.txt").read_bytes(), b"one")
+        self.assertEqual((destination / "two" / "data.txt").read_bytes(), b"two")
+
+    def test_send_empty_folder_completes_and_creates_root(self):
+        a, b = self.start_nodes("a", "b")
+        self.link(a, b)
+        folder = self.root / "sources" / "Empty"
+        folder.mkdir(parents=True)
+
+        transfer_id = self.run_folder_transfer(a, b, folder)
+
+        self.assertTrue((self.session_dir(b, transfer_id) / "Empty").is_dir())
+
+    def test_send_folder_connection_failure_reports_error(self):
+        a, b = self.start_nodes("a", "b")
+        b_id = self.link(a, b)
+        folder = self.root / "sources" / "Offline"
+        folder.mkdir(parents=True)
+        (folder / "x.txt").write_bytes(b"x")
+        a.discovery.peers[b_id]["tcp_port"] = self._unique_port()
+        a_events = self.events(a)
+
+        a.app.send_folder(b_id, str(folder))
+
+        self.assertTrue(wait_until(lambda: self.any_finished(a_events, True)))
+        self.assertTrue(wait_until(lambda: not a.app.is_busy()))
+        self.assertFalse(a.app.get_transfer_status()["busy"])
+
+    def test_send_folder_cancel_mid_transfer_keeps_completed_file(self):
+        a, b = self.start_nodes("a", "b")
+        folder = self.root / "sources" / "Cancel"
+        folder.mkdir(parents=True)
+        (folder / "a-small.txt").write_bytes(b"small payload")
+        (folder / "b-large.bin").write_bytes(bytes(range(256)) * 65536)
+
+        transfer_id = self.begin_folder_transfer(a, b, folder)
+        self.wait_file_state(b, transfer_id, 0, FileState.Completed)
+        self.assertTrue(b.app.cancel_transfer())
+        self.wait_session_state(b, transfer_id, SessionState.Cancelled)
+        self.wait_session_state(a, transfer_id, SessionState.Cancelled)
+
+        record = self.detail(b, transfer_id)
+        self.assertEqual(record.files[0].file_state, FileState.Completed)
+        self.assertEqual(record.files[1].file_state, FileState.Cancelled)
+        destination = self.session_dir(b, transfer_id) / "Cancel"
+        self.assertEqual((destination / "a-small.txt").read_bytes(), b"small payload")
+
+    def test_send_folder_file_changes_mid_transfer_fails_session(self):
+        a, b = self.start_nodes("a", "b")
+        folder = self.root / "sources" / "Changing"
+        folder.mkdir(parents=True)
+        (folder / "a.txt").write_bytes(b"first payload")
+        second = folder / "b.txt"
+        second.write_bytes(b"original second")
+
+        real_validate = sender_module.validate_source
+        calls = {"count": 0}
+
+        def validate_then_change(path, **kwargs):
+            calls["count"] += 1
+            if calls["count"] == 2:
+                Path(path).write_bytes(b"changed second payload")
+            return real_validate(path, **kwargs)
+
+        with mock.patch.object(
+            sender_module, "validate_source", side_effect=validate_then_change
+        ):
+            transfer_id = self.begin_folder_transfer(a, b, folder)
+            self.wait_session_state(a, transfer_id, SessionState.Failed)
+
+        record = self.detail(a, transfer_id)
+        self.assertEqual(record.files[0].file_state, FileState.Completed)
+        # A source that changes before its file starts stays Pending; the session fails.
+        self.assertEqual(record.files[1].file_state, FileState.Pending)
+        self.assertTrue(wait_until(lambda: not a.app.is_busy() and not b.app.is_busy()))
 
     # Requirement 10
 
@@ -649,6 +852,18 @@ class IntegrationTestCase(unittest.TestCase):
             (self.session_dir(b, transfer_id) / completed.final_name).read_bytes(),
             first_payload,
         )
+
+    def test_sender_cancel_mid_transfer_cancels_both_sides(self):
+        a, b = self.start_nodes("a", "b")
+        first = self.write_file("first.txt", b"first payload")
+        second = self.write_file("second.bin", bytes(range(256)) * 65536)
+        transfer_id = self.begin_transfer(a, b, [first, second])
+
+        self.wait_file_state(b, transfer_id, 0, FileState.Completed)
+        self.assertTrue(a.app.cancel_transfer())
+        self.wait_session_state(a, transfer_id, SessionState.Cancelled)
+        self.wait_session_state(b, transfer_id, SessionState.Cancelled)
+        self.assertEqual(list(b.receive_dir.rglob("*.part")), [])
 
     def test_integration_cancel_multi_file(self):
         a, b = self.start_nodes("a", "b")

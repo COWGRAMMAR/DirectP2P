@@ -21,14 +21,15 @@ Istilah status di dokumen ini:
 | `src/app.py` | Application Layer: lifecycle, klaim sesi, event, alur incoming/outgoing, approval bridge | `Application`, `AppEvent`, `ApplicationError`, `BusyError`, `PeerUnavailableError`, `NotRunningError` | `_send_worker`, `_on_offer`, `_approve`, `_poll_loop`, `_summarize`, `_claim`, `_release`, `_emit` |
 | `src/cli.py` | CLI teks sementara lewat Application API | `run_cli(app, *, stdin, stdout)`, `HELP` | `_cmd_*`, `_format_event`, `_split` |
 | `src/main.py` | Bootstrap Application dan CLI | `default_db_path()`, `create_application(...)`, `main()` | - |
-| `src/transfer/sender.py` | Mesin pengirim: OFFER/ACCEPT, CHUNK Stop-and-Wait, COMPLETE, resume | `Sender`, `prepare_files`, `OutgoingFile`, `SendResult`, `SenderError`, `OfferRejected`, `SenderProtocolViolation`, `SenderCancelled` | `_send_file`, `_send_chunks`, `_resume_file`, `_answer_resume`, `_pause_ack`, `_mark_*` |
-| `src/transfer/receiver.py` | Mesin penerima: OFFER, CHUNK/ACK, verifikasi, finalisasi, resume | `Receiver`, `OfferFile`, `Offer`, `ReceiverError`, `OfferValidationError`, `ProtocolViolation` | `_serve`, `_receive_files`, `_receive_chunks`, `_negotiate_resume`, `_verify_and_finalize`, `_fail*`, `_interrupt` |
+| `src/transfer/sender.py` | Mesin pengirim: OFFER/ACCEPT, CHUNK Stop-and-Wait, COMPLETE, resume, mode folder | `Sender`, `prepare_files`, `OutgoingFile`, `SendResult`, `SenderError`, `OfferRejected`, `SenderProtocolViolation`, `SenderCancelled`, `OfferTooLargeError` | `_send_file`, `_send_chunks`, `_resume_file`, `_answer_resume`, `_pause_ack`, `_mark_*` |
+| `src/transfer/receiver.py` | Mesin penerima: OFFER, CHUNK/ACK, verifikasi, finalisasi, resume, layout folder | `Receiver`, `OfferFile`, `Offer`, `ReceiverError`, `OfferValidationError`, `ProtocolViolation` | `_serve`, `_serve_resume`, `_parse_offer`, `_make_directories`, `_receive_files`, `_receive_chunks`, `_negotiate_resume`, `_verify_and_finalize`, `_fail*`, `_interrupt` |
+| `src/transfer/folder_scan.py` | Scan folder rekursif: file reguler, direktori kosong, validasi path | `scan_folder`, `FolderScan`, `ScannedFile`, `MAX_COMPONENT_CHARS`, `MAX_RELATIVE_PATH_CHARS` | `_check_segment`, `_check_relative_path` |
 | `src/transfer/part_file.py` | Penulis `.part`: durability chunk dan recovery checkpoint | `PartFileWriter`, `PartFileError`, `PartFileValidationError`, `PartFileStateError`, `PartFileRecoveryError` | - |
 | `src/transfer/state.py` | Model lifecycle sesi/file, transisi dan guard (pure) | `SessionState`, `FileState`, `SessionEvent`, `FileEvent`, `session_transition`, `file_transition`, `session_transition_allowed`, `file_transition_allowed`, `StateTransitionError` | - |
 | `src/storage/store.py` | Schema SQLite, pragma, transaksi, API Storage | `Storage`, `open_storage` | `_begin`, `_commit`, `_exec`, `_map_db_error`, `_validated_*` |
 | `src/storage/models.py` | Dataclass record Storage | `TransferRecord`, `TransferFileRecord`, `TransferSessionDetail`, `CheckpointRecord`, `HistoryRecord` | - |
 | `src/storage/errors.py` | Hierarchy exception Storage | `StorageError` dan turunannya | - |
-| `src/network/protocol.py` | Framing TCP: length prefix + JSON header + payload | `validate`, `recv_exact`, `send_message`, `recv_message`, `ProtocolError`, konstanta | - |
+| `src/network/protocol.py` | Framing TCP: length prefix + JSON header + payload | `validate`, `recv_exact`, `header_size`, `send_message`, `recv_message`, `ProtocolError`, konstanta | - |
 | `src/network/listener.py` | TCP listener port 38471 | `TcpListener`, `PortUnavailable`, `TCP_PORT`, `CLIENT_TIMEOUT` | `_run`, `_handle`, `_send_reject` |
 | `src/network/discovery.py` | UDP discovery port 38470 | `DiscoveryService`, `qualifying_broadcasts`, `UDP_PORT` | `_run`, `_record_announce`, `_prune` |
 | `src/file_integrity.py` | SHA-256 streaming, source fingerprint/validation, chunk reader | `sha256_file`, `source_fingerprint`, `validate_source`, `read_chunk`, `SourceFingerprint`, `CHUNK_SIZE`, exception hierarchy | - |
@@ -83,7 +84,7 @@ Application(
 - `tcp_port`: port listener TCP.
 - `discovery`: instance discovery yang diinject; default dibuat saat `start()`.
 - `now_ns`: callable pengembali waktu nanodetik.
-- Konstanta kelas: `APPROVAL_TIMEOUT = 15`, `POLL_INTERVAL = 1.0`.
+- Konstanta kelas: `APPROVAL_TIMEOUT = 300`, `POLL_INTERVAL = 1.0`.
 
 #### Lifecycle
 
@@ -111,6 +112,9 @@ def get_receive_dir(self) -> str
 ```python
 def get_devices(self) -> list[dict]
 def send_files(self, device_id, paths) -> None
+def send_folder(self, device_id, root) -> None
+def send_paths(self, device_id, paths) -> None
+def preview_folder(self, root) -> dict
 ```
 
 `get_devices()` mengembalikan list dict berisi `device_id`, `device_name`, `ip`, `tcp_port`, `online`. Sebelum `start()` hasilnya `[]`.
@@ -122,8 +126,23 @@ def send_files(self, device_id, paths) -> None
 - `ApplicationError` bila path kosong atau bukan file.
 - `BusyError` bila sudah ada sesi aktif.
 
+`send_folder(device_id, root)` memvalidasi `root` dengan `Path(root).is_symlink()` dan `Path(root).is_dir()`, lalu menerapkan allowlist pada root. Root yang bukan direktori, berupa symlink, atau di luar allowlist ditolak `ApplicationError` sebelum sesi diklaim. Error `NotRunningError`, `PeerUnavailableError`, dan `BusyError` sama dengan `send_files`. Scan folder dan pengiriman berjalan di worker; error scan (direktori tidak terbaca, path tidak valid) tidak dilempar ke pemanggil, melainkan dilaporkan lewat `transfer_finished`.
+
+`send_paths(device_id, paths)` adalah dispatcher:
+
+- Satu path yang `is_dir()` dikirim ke `send_folder`.
+- Semua path `is_file()` dan bukan symlink dikirim ke `send_files`.
+- Selain itu, termasuk campuran file dan folder, ditolak `ApplicationError`.
+- List kosong ditolak `ApplicationError`.
+
+`preview_folder(root)` memvalidasi root seperti `send_folder` (harus berjalan, direktori, bukan symlink, di dalam allowlist), menjalankan `scan_folder`, lalu mengembalikan dict berisi `root_name`, `file_count`, `directory_count`, `total_size`, `skipped_symlinks`, `header_bytes`, `limit_bytes`, dan `files` (daftar relative path file untuk preview TUI). `header_bytes` adalah ukuran OFFER yang diperkirakan untuk metadata tersebut, dan `limit_bytes` adalah `MAX_HEADER` (32768). Error: `NotRunningError`, `ApplicationError` (root tidak valid, di luar allowlist, atau gagal di-scan). Preview tidak memulai transfer dan tidak membuat sesi.
+
 ```python
 app.send_files(device["device_id"], ["C:/data/laporan.pdf"])
+app.send_folder(device["device_id"], "C:/data/proyek")
+app.send_paths(device["device_id"], ["C:/data/a.pdf", "C:/data/b.pdf"])
+info = app.preview_folder("C:/data/proyek")
+print(info["root_name"], info["file_count"], info["header_bytes"])
 ```
 
 #### Resume
@@ -172,6 +191,8 @@ def subscribe_events(self, callback) -> callable
         "transfer_id": str,
         "peer_device_id": str,
         "files": [str],
+        "root_name": str | None,
+        "directory_count": int,
     } | None,
     "session": {
         "transfer_id": str,
@@ -195,6 +216,8 @@ def subscribe_events(self, callback) -> callable
 }
 ```
 
+`pending_offer["files"]` berisi `relative_path` bila ada, selain itu `name`. `root_name` bernilai `None` untuk offer plain. `directory_count` adalah `len(offer.directories)`.
+
 `get_transfer_history()` memanggil `Storage.list_transfer_history`. `HistoryRecord` berisi `transfer_id`, `file_id`, `name`, `extension`, `size_bytes`, `transfer_time_ns`, `peer_device_name`, `direction`, `status`. `file_id == ""` menandai baris level sesi (misalnya sesi `Rejected`).
 
 `subscribe_events(callback)` menerima callable `callback(event: AppEvent)` dan mengembalikan fungsi `unsubscribe`. Event dijelaskan di bagian C.
@@ -203,12 +226,38 @@ def subscribe_events(self, callback) -> callable
 
 Modul ini dipakai `Application`, test, dan tooling. UI tidak memanggilnya langsung.
 
+#### Folder scanner (`src/transfer/folder_scan.py`)
+
+```python
+from src.transfer.folder_scan import (
+    scan_folder, FolderScan, ScannedFile,
+    MAX_COMPONENT_CHARS, MAX_RELATIVE_PATH_CHARS,
+)
+
+def scan_folder(root) -> FolderScan
+```
+
+`ScannedFile` (frozen): `path: Path`, `relative_path: str`.
+`FolderScan` (frozen): `root_name: str`, `files: tuple`, `directories: tuple`, `skipped_symlinks: int = 0`. `file_count` dan `directory_count` adalah property yang mengembalikan panjang `files` dan `directories`.
+
+`MAX_COMPONENT_CHARS = 255`, `MAX_RELATIVE_PATH_CHARS = 1024`.
+
+`scan_folder(root)` berperilaku sebagai berikut:
+
+- `root` diubah dengan `Path(root).absolute()`. Root yang bukan direktori atau berupa symlink dilempar `ValueError` dengan pesan `folder root must be an existing directory, not a symlink: <path>`. Nama root divalidasi sebagai satu segmen.
+- Traversal memakai `os.walk(root, topdown=True, followlinks=False, onerror=...)`; error baca direktori dilempar ulang sebagai `OSError`.
+- Symlink file dan symlink direktori dilewati dan dihitung di `skipped_symlinks`. File yang bukan regular file (`stat.S_ISREG` gagal) dilewati tanpa dihitung.
+- `files` dan `directories` diurutkan berdasarkan `relative_path`. `directories` hanya berisi direktori yang tidak menjadi induk dari file mana pun, jadi folder kosong dan folder yang hanya berisi subfolder kosong tetap masuk.
+- `relative_path` memakai `/` sebagai separator (`as_posix()`), bukan separator platform.
+- Setiap segmen divalidasi: tidak kosong, tanpa karakter `:*?"<>|`, tidak berakhir titik atau spasi, bukan reserved name Windows (`CON`, `PRN`, `AUX`, `NUL`, `COM1` sampai `COM9`, `LPT1` sampai `LPT9`), maksimal 255 karakter per segmen dan 1024 karakter total. Pelanggaran melempar `ValueError` dengan pesan yang menyebut penyebabnya.
+
 #### Sender (`src/transfer/sender.py`)
 
 ```python
 from src.transfer.sender import (
     Sender, prepare_files, OutgoingFile, SendResult,
     SenderError, OfferRejected, SenderProtocolViolation, SenderCancelled,
+    OfferTooLargeError,
 )
 
 def prepare_files(paths) -> list[OutgoingFile]
@@ -233,17 +282,21 @@ class Sender:
         resume=None,
         receiver_device_name=None,
         on_session_started=None,
+        folder=None,
     ) -> SendResult
 ```
 
-`OutgoingFile` (frozen): `file_id`, `path`, `name`, `size`, `sha256`, `mtime_ns`.
+`OutgoingFile` (frozen): `file_id`, `path`, `name`, `size`, `sha256`, `mtime_ns`, `relative_path: str = None`. `relative_path` hanya diisi pada mode folder.
 `SendResult` (frozen): `transfer_id: str`, `completed_file_ids: tuple[str, ...]`.
 
 - `prepare_files(paths)`: fingerprint setiap path. Raises `ValueError` bila list kosong, `FileIntegrityError` bila sumber tidak bisa dibaca.
 - `Sender.__init__`: `chunk_size` harus `int` di rentang `1..CHUNK_SIZE`, selain itu `ValueError`. `connect` default `socket.create_connection`.
 - `send()`: bila `resume is None`, membuat sesi baru lalu mengirim. Bila `resume` diisi `TransferSessionDetail`, melanjutkan sesi. `on_session_started(transfer_id)` dipanggil setelah sesi dibuat atau di awal resume. Return `SendResult`. Side effect: menulis state dan checkpoint ke Storage, I/O jaringan.
+- Parameter `folder` menerima `FolderScan` dan hanya dipakai saat `resume is None`. File dipersiapkan dari `folder.files` lewat `prepare_files`, lalu `relative_path` tiap `OutgoingFile` diisi dari hasil scan. `folder.files` kosong tetap menghasilkan OFFER yang valid asalkan `root_name` ada; `directories` boleh kosong. `_offer_header` menambahkan `root_name`, `directories`, dan `files[].relative_path` hanya pada mode folder.
+- Pre-flight ukuran header berjalan sebelum sesi dibuat. Bila `header_size(offer) > MAX_HEADER`, `send` melempar `OfferTooLargeError` dan tidak ada baris sesi baru. Atributnya: `actual_bytes`, `limit_bytes`, `file_count`, `directory_count`. Pesan exception: `offer header is <actual_bytes> bytes, limit is <limit_bytes> bytes (<file_count> files, <directory_count> directories)`.
+- Saat resume, `folder` diabaikan: OFFER dibangun ulang dari record Storage, sehingga `root_name`, `directories`, dan `relative_path` tidak dikirim ulang.
 
-Exception yang bisa keluar dari `send()`: `OfferRejected` (atribut `transfer_id`, `reason`), `SenderCancelled` (atribut `transfer_id`), `SenderProtocolViolation`, `OSError`, `FileIntegrityError`, `ProtocolError`, `StateTransitionError`, `StorageError`.
+Exception yang bisa keluar dari `send()`: `OfferRejected` (atribut `transfer_id`, `reason`), `SenderCancelled` (atribut `transfer_id`), `SenderProtocolViolation`, `OfferTooLargeError`, `OSError`, `FileIntegrityError`, `ProtocolError`, `StateTransitionError`, `StorageError`.
 
 #### Receiver (`src/transfer/receiver.py`)
 
@@ -271,8 +324,8 @@ class Receiver:
     def on_offer(self, header, conn)
 ```
 
-`OfferFile` (frozen): `file_id`, `name`, `size`, `sha256`.
-`Offer` (frozen): `transfer_id`, `sender_device_id`, `receiver_device_id`, `files: tuple`.
+`OfferFile` (frozen): `file_id`, `name`, `size`, `sha256`, `relative_path: str | None = None`. Property `path` mengembalikan `relative_path` bila ada, selain itu `name`.
+`Offer` (frozen): `transfer_id`, `sender_device_id`, `receiver_device_id`, `files: tuple`, `root_name: str | None = None`, `directories: tuple[str, ...] = ()`.
 
 Hook constructor:
 
@@ -285,6 +338,22 @@ Hook constructor:
 - `now_ns`: callable waktu nanodetik.
 
 `on_offer(header, conn)` adalah entry point yang dipanggil listener. Return `None` bila sukses, atau instance `Exception` bila gagal. Method ini tidak pernah melempar ke thread listener. `is_busy()` menunjukkan apakah sedang ada sesi incoming aktif.
+
+Layout folder di sisi penerima:
+
+- Destination file adalah `session_dir / root_name / relative_path` bila `root_name` ada, atau `session_dir / relative_path` bila tidak ada. Pada offer plain tanpa `relative_path`, hasilnya `session_dir / name`.
+- `root_name` dan setiap entri `directories` dibuat setelah approval dan sebelum ACCEPT, dengan `mkdir(parents=True, exist_ok=True)`. Kegagalan membuat direktori menghasilkan REJECT `RECEIVER_ERROR` dan tidak ada baris sesi.
+- Saat resume, root dan direktori dibuat ulang. Komponen path yang berupa symlink atau file ditolak sebelum `mkdir`, dengan REJECT `RECEIVER_ERROR`.
+- `ACCEPT` untuk offer folder membawa `folder_layout: true`. Offer plain mengirim ACCEPT tanpa field itu.
+- `original_name` pada record file diisi `OfferFile.path` (relative path bila ada).
+
+Validasi offer:
+
+- `root_name`, `directories`, dan `relative_path` divalidasi oleh `_parse_offer` lewat `_validate_relative_path`, `_validate_root_name`, dan `_check_path_invariants`. Aturannya: separator `/`, tanpa segmen kosong, `.`, atau `..`, tanpa drive atau path absolut, tanpa backslash, tanpa NUL atau karakter kontrol, maksimal 255 karakter per segmen dan 1024 karakter total, tanpa reserved name Windows, karakter `:*?"<>|`, atau titik/spasi di akhir segmen. Segmen terakhir `relative_path` harus sama dengan `name`.
+- Invariant lintas entri: `relative_path` unik, `directories` unik, path file tidak sama dengan entri direktori, tidak ada path file yang menjadi induk path file lain, dan tidak ada tabrakan setelah normalisasi case-insensitive (`casefold()`).
+- Pelanggaran aturan atau invariant menghasilkan `OfferValidationError`, lalu REJECT `INVALID_OFFER` tanpa sesi dan tanpa direktori dibuat.
+- `files` kosong hanya diterima bila `root_name` ada.
+- Pada resume, `original_name` tersimpan harus sama dengan `OfferFile.path`; perbedaan menghasilkan REJECT `SESSION_MISMATCH`.
 
 #### PartFileWriter (`src/transfer/part_file.py`)
 
@@ -348,16 +417,29 @@ next_state = file_transition(
 from src.network.protocol import (
     PROTOCOL_VERSION, RESUME_TIMEOUT, MAX_HEADER, MAX_PAYLOAD,
     MESSAGE_TYPES, REQUIRED_FIELDS, REJECT_REASONS, FILE_FAILED_REASONS,
-    ProtocolError, validate, recv_exact, send_message, recv_message,
+    ProtocolError, validate, recv_exact, header_size, send_message, recv_message,
 )
 
 def validate(header) -> None
 def recv_exact(sock, n) -> bytes
+def header_size(header) -> int
 def send_message(sock, header, payload=b"") -> None
 def recv_message(sock) -> tuple[dict, bytes]
 ```
 
 Nilai konstanta: `PROTOCOL_VERSION = 1`, `RESUME_TIMEOUT = 20`, `MAX_HEADER = 32 * 1024`, `MAX_PAYLOAD = 1024 * 1024`. `REJECT_REASONS` dipakai validasi `RESUME_REJECT` (`SOURCE_MISSING`, `SOURCE_CHANGED`, `SESSION_MISMATCH`). `FILE_FAILED_REASONS` (`HASH_MISMATCH`, `SOURCE_INVALID`, `FILE_ERROR`). Detail wire ada di `docs/protocol-contract.md`.
+
+`header_size(header)` mengembalikan panjang byte hasil `json.dumps(header, separators=(",", ":")).encode()`, ekspresi yang sama dengan yang dipakai `send_message` untuk batas `MAX_HEADER`. `send_message` menolak header di atas `MAX_HEADER` dengan `ProtocolError("header too large")`; `recv_message` menolak panjang di luar `1..MAX_HEADER` dengan `ProtocolError("header length out of range")`.
+
+Metadata OFFER:
+
+- `root_name` opsional, harus string tidak kosong.
+- `directories` opsional, harus list string tidak kosong.
+- `files[].relative_path` opsional, harus string tidak kosong.
+- `files` boleh kosong hanya bila `root_name` ada; tanpa `root_name`, `validate` melempar `ProtocolError("invalid files")`.
+- `validate` tidak memakai whitelist kunci, jadi kunci tambahan diterima.
+
+ACCEPT hanya mewajibkan `transfer_id`. Receiver menambahkan `folder_layout: true` pada ACCEPT untuk offer folder, dan `validate` menerima kunci tambahan itu.
 
 `src/network/listener.py`:
 
@@ -431,7 +513,7 @@ Semua event dikirim sebagai `AppEvent(kind, data)` lewat `subscribe_events`.
 | Kind | Kapan | Isi `data` |
 |---|---|---|
 | `peers_changed` | Poller mendeteksi snapshot peer berubah | `{"devices": [{"device_id", "device_name", "ip", "tcp_port", "online"}]}` |
-| `offer_received` | Offer masuk dan menunggu approval | `{"transfer_id", "peer_device_id", "files": [{"file_id", "name", "size", "sha256"}]}` |
+| `offer_received` | Offer masuk dan menunggu approval | `{"transfer_id", "peer_device_id", "files": [{"file_id", "name", "size", "sha256", "relative_path"?}], "root_name", "directory_count"}` |
 | `transfer_updated` | Poller melihat summary sesi aktif berubah | `{"transfer_id", "session": {...}}` (bentuk sama dengan `session` di `get_transfer_status`) |
 | `transfer_finished` | Worker outgoing atau handler incoming selesai | `{"transfer_id", "direction", "status": dict | None, "error": str | None}` |
 
@@ -442,13 +524,14 @@ Aturan thread:
 - Exception dari callback ditelan; callback yang error tidak menghentikan transfer.
 - Tidak ada urutan global antar thread. Jangan mengandalkan urutan event dari thread berbeda.
 - Callback harus thread-safe dan cepat. Jangan memanggil `shutdown()` dari callback.
-- Satu `transfer_finished` dikirim per sesi, dengan `error` berformat `"NamaException: pesan"` atau `None`.
+- Satu `transfer_finished` dikirim per sesi, dengan `error` berformat `"NamaException: pesan"` atau `None`. `OfferTooLargeError` dipetakan Application menjadi teks yang menyebut batas, ukuran aktual, jumlah file, jumlah direktori, dan saran memisahkan folder.
+- Pada worker outgoing, `status` diisi ringkasan sesi terakhir dari Storage bila baris sesi ada, termasuk saat transfer gagal. Untuk sesi yang dibatalkan tanpa baris sesi, `status` berisi `{"session_state": "Cancelled"}`.
 
 ### Callback engine
 
 | Hook | Dipanggil oleh | Signature | Aturan |
 |---|---|---|---|
-| `approve` | Receiver | `(offer: Offer) -> bool` | Exception dianggap menolak. Timeout ditentukan Application (`APPROVAL_TIMEOUT = 15`). |
+| `approve` | Receiver | `(offer: Offer) -> bool` | Exception dianggap menolak. Timeout ditentukan Application (`APPROVAL_TIMEOUT = 300`). |
 | `on_name_conflict` | Receiver | `(file: OfferFile, destination: Path) -> str` | `"rename"` (default), `"overwrite"`, atau `"skip"`. Nilai lain diperlakukan `"rename"`. |
 | `part_writer` | Receiver | `(path, size_bytes, file_id) -> PartFileWriter` | Exception membuat file `Failed`. |
 | `peer_name` | Receiver | `(sender_id: str) -> str | None` | Exception atau `None` jatuh ke `sender_id`. |
@@ -582,7 +665,8 @@ ApplicationError
 SenderError
 |-- OfferRejected          (transfer_id, reason)
 |-- SenderProtocolViolation
-`-- SenderCancelled         (transfer_id)
+|-- SenderCancelled         (transfer_id)
+`-- OfferTooLargeError     (actual_bytes, limit_bytes, file_count, directory_count)
 
 ReceiverError
 |-- OfferValidationError
@@ -628,6 +712,7 @@ FileIntegrityError
 | `BusyError` | Sesi lain aktif | Tidak berubah | Tunggu sesi selesai |
 | `ApplicationError` | Path tidak valid, transfer tidak resumable | Tidak berubah | Perbaiki input |
 | `OfferRejected` | Penerima menolak offer | Sesi `Rejected` | Tampilkan `reason` |
+| `OfferTooLargeError` | Header OFFER folder melebihi `MAX_HEADER` | Tidak ada sesi dibuat | Pilih folder lebih kecil atau kirim terpisah |
 | `SenderCancelled` | Penerima mengirim `CANCEL` | Sesi `Cancelled` | Berhenti |
 | `SenderProtocolViolation` | Balasan protokol tidak sesuai | File/sesi `Interrupted` atau `Failed` | Laporkan, cek peer |
 | `OSError` saat connect | Host tidak bisa dihubungi | Sesi `Failed` | Tawarkan retry |
@@ -681,6 +766,35 @@ unsubscribe()
 app.shutdown()
 ```
 
+### Kirim folder
+
+```python
+info = app.preview_folder("C:/data/proyek")
+print(info["root_name"], info["file_count"], info["directory_count"])
+print(info["header_bytes"], info["limit_bytes"])
+
+app.send_folder(devices[0]["device_id"], "C:/data/proyek")
+# atau dispatcher yang sama untuk file dan folder:
+app.send_paths(devices[0]["device_id"], ["C:/data/proyek"])
+```
+
+Pada engine langsung, hasil scan diteruskan lewat parameter `folder`:
+
+```python
+from src.transfer.folder_scan import scan_folder
+from src.transfer.sender import Sender
+
+scan = scan_folder("C:/data/proyek")
+sender = Sender(storage, device_id=storage.get_device_id())
+result = sender.send(
+    "192.168.1.20",
+    38471,
+    None,
+    receiver_device_id="11111111-1111-1111-1111-111111111111",
+    folder=scan,
+)
+```
+
 ### Approval offer masuk
 
 ```python
@@ -692,7 +806,7 @@ def on_event(event):
 app.subscribe_events(on_event)
 ```
 
-`accept_transfer()` mengembalikan `False` bila tidak ada offer pending. Offer kedaluwarsa setelah `APPROVAL_TIMEOUT = 15` detik dan dianggap ditolak.
+`accept_transfer()` mengembalikan `False` bila tidak ada offer pending. Offer kedaluwarsa setelah `APPROVAL_TIMEOUT = 300` detik dan dianggap ditolak.
 
 ### Resume setelah restart
 
@@ -777,7 +891,10 @@ finally:
 - Jangan mengubah state lewat SQL. Semua perubahan state lewat API Storage agar edge dan invariant diperiksa.
 - Jangan menduplikasi fungsi yang sudah ada: hashing dari `src.file_integrity`, transisi dari `src.transfer.state`, framing dari `src.network.protocol`.
 - Callback event berjalan di thread emitter, tanpa lock Application, tanpa urutan global. Jangan memblokir, jangan memanggil `shutdown()`, dan tangani data secara thread-safe.
-- `send_files` dan `resume_transfer` asinkron. Baca hasil dari `get_transfer_status()`, `transfer_updated`, dan `transfer_finished`.
+- `send_files`, `send_folder`, `send_paths`, dan `resume_transfer` asinkron. Baca hasil dari `get_transfer_status()`, `transfer_updated`, dan `transfer_finished`.
+- `send_paths` hanya dispatcher: satu direktori menjadi `send_folder`, kumpulan file reguler menjadi `send_files`, campuran ditolak. Satu folder root per sesi; multi-file plain tetap boleh dalam satu sesi.
+- Direktori bukan entitas state. `directories` tidak pernah menjadi `OutgoingFile`, tidak menerima `file_id`, dan tidak masuk antrean CHUNK atau ACK.
+- Semua path di wire (`root_name`, `directories`, `relative_path`) memakai `/` dan bersifat relatif. Jangan membangun path wire dari separator platform.
 - `resume_transfer` hanya untuk sesi `outgoing`; sesi `incoming` mengembalikan `False`.
 - `cancel_transfer`, `retry_file`, `skip_file` hanya berlaku untuk sesi incoming aktif.
 - Approval offer dijawab dalam `APPROVAL_TIMEOUT` detik.

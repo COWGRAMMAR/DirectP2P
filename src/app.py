@@ -5,13 +5,20 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from src.default_paths import default_receive_dir
 from src.network.discovery import DiscoveryService
 from src.network.listener import PortUnavailable, TcpListener
-from src.network.protocol import PROTOCOL_VERSION, send_message
+from src.network.protocol import (
+    MAX_HEADER,
+    PROTOCOL_VERSION,
+    header_size,
+    send_message,
+)
 from src.storage import TransferSessionDetail, open_storage
 from src.storage.errors import StorageError
+from src.transfer.folder_scan import scan_folder
 from src.transfer.receiver import Receiver
-from src.transfer.sender import Sender, SenderCancelled
+from src.transfer.sender import OfferTooLargeError, Sender, SenderCancelled
 from src.transfer.state import FileState, SessionState
 
 
@@ -66,7 +73,7 @@ def _is_within_any(path, roots):
 
 
 class Application:
-    APPROVAL_TIMEOUT = 15
+    APPROVAL_TIMEOUT = 300
     POLL_INTERVAL = 1.0
 
     def __init__(
@@ -102,6 +109,7 @@ class Application:
         self._active_conn = None
         self._active_transfer_id = None
         self._outgoing_socket = None
+        self._outgoing_cancel = None
         self._pending = None
         self._pending_conflict = None
         self._control = None
@@ -133,7 +141,7 @@ class Application:
         override = os.environ.get("DIRECTP2P_RECEIVE_DIR")
         if override:
             return override
-        return str(Path.home() / "Downloads" / "DirectP2P")
+        return str(default_receive_dir())
 
     def start(self):
         with self._lock:
@@ -253,6 +261,7 @@ class Application:
             self._active_conn = None
             self._active_transfer_id = None
             self._outgoing_socket = None
+            self._outgoing_cancel = None
             self._active_direction = None
             self._pending = None
             self._pending_conflict = None
@@ -366,6 +375,130 @@ class Application:
             self._release("outgoing")
             raise
 
+    def send_folder(self, device_id, root):
+        with self._lock:
+            running = self._running
+            self._last_error = None
+        if not running:
+            raise NotRunningError("application is not running")
+
+        peers = self._peers_snapshot() or []
+        peer = next((p for p in peers if p["device_id"] == device_id), None)
+        if peer is None or not peer.get("online"):
+            raise PeerUnavailableError("peer unavailable: " + str(device_id))
+
+        root_path = Path(root)
+        if root_path.is_symlink() or not root_path.is_dir():
+            raise ApplicationError(
+                "folder root must be an existing directory, not a symlink"
+            )
+
+        allowed = self._allowed_dirs
+        if allowed is not None and not _is_within_any(str(root_path), allowed):
+            raise ApplicationError(
+                "path outside allowed directories: " + str(root_path)
+            )
+
+        if not self._claim("outgoing"):
+            raise BusyError("a transfer session is already active")
+
+        worker = threading.Thread(
+            target=self._send_worker,
+            args=(
+                device_id,
+                peer["ip"],
+                peer["tcp_port"],
+                None,
+                None,
+                peer.get("device_name"),
+            ),
+            kwargs={"folder_root": str(root_path)},
+            daemon=True,
+        )
+        with self._lock:
+            self._worker_thread = worker
+        try:
+            worker.start()
+        except BaseException:
+            self._release("outgoing")
+            raise
+
+    def send_paths(self, device_id, paths):
+        paths = [Path(path) for path in paths]
+        if not paths:
+            raise ApplicationError("no paths to send")
+        if len(paths) == 1 and paths[0].is_dir():
+            return self.send_folder(device_id, str(paths[0]))
+        if all(path.is_file() and not path.is_symlink() for path in paths):
+            return self.send_files(device_id, [str(path) for path in paths])
+        raise ApplicationError(
+            "paths must be one folder or a list of regular files: "
+            + ", ".join(str(path) for path in paths)
+        )
+
+    def preview_folder(self, root):
+        with self._lock:
+            running = self._running
+        if not running:
+            raise NotRunningError("application is not running")
+
+        root_path = Path(root)
+        if root_path.is_symlink() or not root_path.is_dir():
+            raise ApplicationError(
+                "folder root must be an existing directory, not a symlink"
+            )
+
+        allowed = self._allowed_dirs
+        if allowed is not None and not _is_within_any(str(root_path), allowed):
+            raise ApplicationError(
+                "path outside allowed directories: " + str(root_path)
+            )
+
+        try:
+            scan = scan_folder(root_path)
+        except (OSError, ValueError) as exc:
+            raise ApplicationError("folder cannot be scanned: {}".format(exc)) from exc
+        try:
+            header = self._preview_offer_header(scan)
+        except OSError as exc:
+            raise ApplicationError(
+                "file disappeared during preview: {}".format(exc)
+            ) from exc
+
+        return {
+            "root_name": scan.root_name,
+            "file_count": scan.file_count,
+            "directory_count": scan.directory_count,
+            "total_size": sum(entry["size"] for entry in header["files"]),
+            "skipped_symlinks": scan.skipped_symlinks,
+            "header_bytes": header_size(header),
+            "limit_bytes": MAX_HEADER,
+            "files": [entry.relative_path for entry in scan.files],
+        }
+
+    @staticmethod
+    def _preview_offer_header(scan):
+        # Only the byte length matters, so placeholders keep the real OFFER shape.
+        return {
+            "type": "OFFER",
+            "protocol_version": PROTOCOL_VERSION,
+            "transfer_id": "0" * 36,
+            "sender_device_id": "0" * 36,
+            "receiver_device_id": "0" * 36,
+            "files": [
+                {
+                    "file_id": "0" * 36,
+                    "name": entry.path.name,
+                    "size": entry.path.stat().st_size,
+                    "sha256": "0" * 64,
+                    "relative_path": entry.relative_path,
+                }
+                for entry in scan.files
+            ],
+            "root_name": scan.root_name,
+            "directories": list(scan.directories),
+        }
+
     def resume_transfer(self, transfer_id, file_id=None):
         with self._lock:
             running = self._running
@@ -452,22 +585,49 @@ class Application:
         return True
 
     def _send_worker(
-        self, device_id, host, port, paths, resume=None, receiver_device_name=None
+        self,
+        device_id,
+        host,
+        port,
+        paths,
+        resume=None,
+        receiver_device_name=None,
+        *,
+        folder_root=None,
     ):
         with self._lock:
+            cancel_event = self._outgoing_cancel
             self._active_transfer_id = (
                 resume.transfer.transfer_id if resume is not None else None
             )
             self._poller_session = None
         storage = None
         transfer_id = resume.transfer.transfer_id if resume is not None else None
+        session_transfer_id = transfer_id
         error = None
         cancelled = False
+        folder = None
         try:
             storage = open_storage(self._db_path)
-            sender = Sender(storage, device_id=self._device_id, connect=self._connect)
+            sender = Sender(
+                storage,
+                device_id=self._device_id,
+                connect=self._connect,
+                cancel_event=cancel_event,
+            )
+
+            if folder_root is not None:
+                try:
+                    folder = scan_folder(folder_root)
+                except (OSError, ValueError) as exc:
+                    error = "folder cannot be sent: {}".format(exc)
+                    with self._lock:
+                        self._last_error = error
+                    return
 
             def on_session_started(new_transfer_id):
+                nonlocal session_transfer_id
+                session_transfer_id = new_transfer_id
                 with self._lock:
                     self._active_transfer_id = new_transfer_id
                     self._last_error = None
@@ -480,26 +640,53 @@ class Application:
                 resume=resume,
                 receiver_device_name=receiver_device_name,
                 on_session_started=on_session_started,
+                folder=folder,
             )
             transfer_id = result.transfer_id
+            session_transfer_id = transfer_id
             with self._lock:
                 self._active_transfer_id = transfer_id
                 self._last_error = None
         except SenderCancelled as exc:
             cancelled = True
             transfer_id = exc.transfer_id
+            session_transfer_id = transfer_id
             with self._lock:
                 self._last_error = None
                 if resume is None:
                     self._active_transfer_id = None
         except Exception as exc:
             transfer_id = getattr(exc, "transfer_id", None)
-            error = "{}: {}".format(type(exc).__name__, exc)
+            if transfer_id is not None:
+                session_transfer_id = transfer_id
+            if isinstance(exc, OfferTooLargeError):
+                error = (
+                    "folder is too large for one offer: {} bytes, limit {} bytes, "
+                    "{} file(s), {} directory(es); select a smaller folder or "
+                    "send parts separately"
+                ).format(
+                    exc.actual_bytes,
+                    exc.limit_bytes,
+                    exc.file_count,
+                    exc.directory_count,
+                )
+            else:
+                error = "{}: {}".format(type(exc).__name__, exc)
             with self._lock:
                 self._last_error = error
                 if resume is None:
                     self._active_transfer_id = None
         finally:
+            summary = None
+            if storage is not None and session_transfer_id is not None:
+                try:
+                    summary = self._summarize(
+                        storage.get_transfer_session(session_transfer_id)
+                    )
+                except StorageError:
+                    summary = None
+            if summary is None and cancelled:
+                summary = {"session_state": "Cancelled"}
             if storage is not None:
                 try:
                     storage.close()
@@ -507,13 +694,15 @@ class Application:
                     pass
             with self._lock:
                 self._outgoing_socket = None
+                if self._outgoing_cancel is cancel_event:
+                    self._outgoing_cancel = None
             self._release("outgoing")
             self._emit(
                 "transfer_finished",
                 {
                     "transfer_id": transfer_id,
                     "direction": "outgoing",
-                    "status": {"session_state": "Cancelled"} if cancelled else None,
+                    "status": summary,
                     "error": error,
                 },
             )
@@ -630,19 +819,24 @@ class Application:
             )
 
     def _approve(self, offer):
-        files = [
-            {
+        files = []
+        for f in offer.files:
+            entry = {
                 "file_id": f.file_id,
                 "name": f.name,
                 "size": f.size,
                 "sha256": f.sha256,
             }
-            for f in offer.files
-        ]
+            # Plain offers may carry relative_path equal to name; show it only when it adds location.
+            if f.relative_path and f.relative_path != f.name:
+                entry["relative_path"] = f.relative_path
+            files.append(entry)
         pending = {
             "transfer_id": offer.transfer_id,
             "peer_device_id": offer.sender_device_id,
             "files": files,
+            "root_name": offer.root_name,
+            "directory_count": len(offer.directories),
             "event": threading.Event(),
             "decision": None,
         }
@@ -654,6 +848,8 @@ class Application:
                 "transfer_id": offer.transfer_id,
                 "peer_device_id": offer.sender_device_id,
                 "files": files,
+                "root_name": offer.root_name,
+                "directory_count": len(offer.directories),
             },
         )
         pending["event"].wait(self.APPROVAL_TIMEOUT)
@@ -729,22 +925,31 @@ class Application:
 
     def cancel_transfer(self):
         with self._lock:
-            if self._active_direction is None or self._active_direction != "incoming":
-                return False
+            direction = self._active_direction
             pending = self._pending
             control = self._control
+            outgoing_cancel = self._outgoing_cancel
+        if direction is None:
+            return False
+        if direction == "incoming":
             if pending is not None:
                 pending["decision"] = False
                 pending["event"].set()
                 return True
-        if control is None:
-            return False
-        control["cancel_event"].set()
-        decision = control.get("decision")
-        if decision is not None:
-            decision["value"] = "cancel"
-            decision["event"].set()
-        return True
+            if control is None:
+                return False
+            control["cancel_event"].set()
+            decision = control.get("decision")
+            if decision is not None:
+                decision["value"] = "cancel"
+                decision["event"].set()
+            return True
+        if direction == "outgoing":
+            if outgoing_cancel is None:
+                return False
+            outgoing_cancel.set()
+            return True
+        return False
 
     def retry_file(self):
         return self._request_decision("retry")
@@ -791,7 +996,11 @@ class Application:
             pending_offer = {
                 "transfer_id": pending["transfer_id"],
                 "peer_device_id": pending["peer_device_id"],
-                "files": [f["name"] for f in pending["files"]],
+                "files": [
+                    f.get("relative_path") or f["name"] for f in pending["files"]
+                ],
+                "root_name": pending["root_name"],
+                "directory_count": pending["directory_count"],
             }
 
         conflict = None
@@ -877,6 +1086,8 @@ class Application:
             if self._active_direction is not None:
                 return False
             self._active_direction = direction
+            if direction == "outgoing":
+                self._outgoing_cancel = threading.Event()
             return True
 
     def _release(self, direction):
@@ -885,6 +1096,7 @@ class Application:
                 self._active_direction = None
             if self._active_direction is None:
                 self._control = None
+                self._outgoing_cancel = None
 
     def _poll_loop(self):
         storage = None

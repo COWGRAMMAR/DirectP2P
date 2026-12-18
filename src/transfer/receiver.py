@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from src.default_paths import default_receive_dir
 from src.file_integrity import sha256_file
 from src.network.protocol import (
     PROTOCOL_VERSION,
@@ -46,6 +47,11 @@ class OfferFile:
     name: str
     size: int
     sha256: str
+    relative_path: str | None = None
+
+    @property
+    def path(self):
+        return self.relative_path or self.name
 
 
 @dataclass(frozen=True)
@@ -54,6 +60,8 @@ class Offer:
     sender_device_id: str
     receiver_device_id: str
     files: tuple
+    root_name: str | None = None
+    directories: tuple[str, ...] = ()
 
 
 class _SkipOffer(Exception):
@@ -90,6 +98,88 @@ def _validate_name(value):
         raise OfferValidationError("file name is not a plain file name")
 
 
+_MAX_SEGMENT_LENGTH = 255
+_MAX_PATH_LENGTH = 1024
+_FORBIDDEN_NAME_CHARS = frozenset(':*?"<>|')
+_RESERVED_NAMES = frozenset(
+    ["CON", "PRN", "AUX", "NUL"]
+    + [f"COM{index}" for index in range(1, 10)]
+    + [f"LPT{index}" for index in range(1, 10)]
+)
+
+
+def _validate_segment(segment, field):
+    _validate_name(segment)
+    if len(segment) > _MAX_SEGMENT_LENGTH:
+        raise OfferValidationError(f"{field} segment exceeds 255 characters")
+    if segment.endswith(".") or segment.endswith(" "):
+        raise OfferValidationError(f"{field} segment ends with a dot or space")
+    if any(char in _FORBIDDEN_NAME_CHARS for char in segment):
+        raise OfferValidationError(f"{field} segment contains a forbidden character")
+    if any(ord(char) < 0x20 for char in segment):
+        raise OfferValidationError(f"{field} segment contains a control character")
+    if segment.split(".", 1)[0].upper() in _RESERVED_NAMES:
+        raise OfferValidationError(f"{field} segment uses a reserved Windows name")
+
+
+def _validate_relative_path(value, field, name=None):
+    if not isinstance(value, str) or not value:
+        raise OfferValidationError(f"{field} must be a non-empty string")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise OfferValidationError(f"{field} is not valid UTF-8") from None
+    if "\\" in value:
+        raise OfferValidationError(f"{field} must use '/' as separator")
+    if value.startswith("/") or value.endswith("/"):
+        raise OfferValidationError(f"{field} must be a relative path")
+    segments = value.split("/")
+    if any(not segment for segment in segments):
+        raise OfferValidationError(f"{field} contains an empty segment")
+    if len(value) > _MAX_PATH_LENGTH:
+        raise OfferValidationError(f"{field} exceeds 1024 characters")
+    for index, segment in enumerate(segments):
+        if index == 0 and len(segment) >= 2 and segment[1] == ":":
+            raise OfferValidationError(f"{field} must not start with a drive")
+        _validate_segment(segment, field)
+    if name is not None and segments[-1] != name:
+        raise OfferValidationError(f"{field} must end with the file name")
+    return segments
+
+
+def _validate_root_name(value):
+    if len(_validate_relative_path(value, "root_name")) != 1:
+        raise OfferValidationError("root_name must be a single segment")
+
+
+def _check_path_invariants(files, directories):
+    file_paths = [item.path for item in files]
+    if len(set(file_paths)) != len(file_paths):
+        raise OfferValidationError("relative_path must be unique per file")
+    if len(set(directories)) != len(directories):
+        raise OfferValidationError("directory entries must be unique")
+    directory_set = set(directories)
+    file_set = set(file_paths)
+    for path in file_paths:
+        if path in directory_set:
+            raise OfferValidationError(f"path {path!r} is both a file and a directory")
+        segments = path.split("/")
+        for index in range(1, len(segments)):
+            parent = "/".join(segments[:index])
+            if parent in file_set:
+                raise OfferValidationError(
+                    f"file path {parent!r} is a parent of {path!r}"
+                )
+    seen = {}
+    for path in file_paths + directories:
+        key = path.casefold()
+        if key in seen:
+            raise OfferValidationError(
+                f"path conflict: {seen[key]!r} and {path!r} differ only by case"
+            )
+        seen[key] = path
+
+
 def _is_inside(path, root):
     try:
         Path(path).resolve().relative_to(Path(root).resolve())
@@ -118,9 +208,7 @@ class Receiver:
             # Downloads is the expected save location on both Windows and Linux.
             configured = os.environ.get("DIRECTP2P_RECEIVE_DIR")
             base_dir = (
-                Path(configured)
-                if configured
-                else Path.home() / "Downloads" / "DirectP2P"
+                Path(configured) if configured else default_receive_dir()
             )
         self._base_dir = Path(base_dir)
         self._approve = approve or (lambda offer: False)
@@ -208,7 +296,7 @@ class Receiver:
 
     def _next_session_dir(self):
         stamp = datetime.fromtimestamp(self._now_ns() / 1_000_000_000).strftime(
-            "%Y-%m-%d_%H-%M-%S"
+            "%d-%m-%Y"
         )
         base = self._base_dir
         candidate = base / stamp
@@ -218,6 +306,37 @@ class Receiver:
             suffix += 1
         return candidate
 
+    def _directory_targets(self, session_dir, offer):
+        base = session_dir
+        targets = []
+        if offer.root_name is not None:
+            base = session_dir / offer.root_name
+            targets.append(base)
+        for entry in offer.directories:
+            targets.append(base.joinpath(*entry.split("/")))
+        return targets
+
+    def _make_directories(self, session_dir, offer):
+        for target in self._directory_targets(session_dir, offer):
+            if not _is_inside(target, session_dir):
+                raise OSError(f"directory escapes session dir: {target}")
+            target.mkdir(parents=True, exist_ok=True)
+
+    def _recreate_directories(self, session_dir, offer):
+        for target in self._directory_targets(session_dir, offer):
+            if not _is_inside(target, session_dir):
+                raise OSError(f"directory escapes session dir: {target}")
+            self._reject_unsafe_components(target, session_dir)
+            target.mkdir(parents=True, exist_ok=True)
+
+    def _reject_unsafe_components(self, path, session_dir):
+        # A symlinked component would make mkdir write outside session_dir.
+        current = path
+        while current != session_dir:
+            if current.is_symlink() or (current.exists() and not current.is_dir()):
+                raise OSError(f"unsafe directory component: {current}")
+            current = current.parent
+
     def _write_metadata(self, session_dir, offer):
         received_at = datetime.fromtimestamp(self._now_ns() / 1_000_000_000)
         lines = [
@@ -225,11 +344,12 @@ class Receiver:
             f"received_at: {received_at.strftime('%Y-%m-%d %H:%M:%S')}",
             f"sender: {offer.sender_device_id}",
             f"receiver: {offer.receiver_device_id}",
-            f"files: {len(offer.files)}",
-            "",
         ]
+        if offer.root_name is not None:
+            lines.append(f"root: {offer.root_name}")
+        lines.extend([f"files: {len(offer.files)}", ""])
         for item in offer.files:
-            lines.append(f"- {item.name} ({item.size} bytes)")
+            lines.append(f"- {item.path} ({item.size} bytes)")
         path = session_dir / f"{offer.transfer_id}.txt"
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return path
@@ -274,6 +394,7 @@ class Receiver:
 
         try:
             session_dir.mkdir(parents=True, exist_ok=True)
+            self._make_directories(session_dir, offer)
             self._write_metadata(session_dir, offer)
         except OSError:
             self._reject(conn, offer.transfer_id, "RECEIVER_ERROR")
@@ -292,7 +413,7 @@ class Receiver:
             self._reject(conn, offer.transfer_id, "RECEIVER_ERROR")
             return
 
-        self._accept(conn, offer.transfer_id)
+        self._accept(conn, offer.transfer_id, folder=offer.root_name is not None)
         self._receive_files(conn, offer, session_dir, policies)
 
     def _serve_resume(self, conn, offer, existing, session_dir):
@@ -313,6 +434,7 @@ class Receiver:
                 record is None
                 or record.size_bytes != f.size
                 or record.sha256_expected != f.sha256
+                or record.original_name != f.path
             ):
                 self._reject(conn, offer.transfer_id, "SESSION_MISMATCH")
                 return
@@ -322,8 +444,13 @@ class Receiver:
         if not session_dir.is_absolute():
             self._reject(conn, offer.transfer_id, "INVALID_OFFER")
             return
+        try:
+            self._recreate_directories(session_dir, offer)
+        except OSError:
+            self._reject(conn, offer.transfer_id, "RECEIVER_ERROR")
+            return
         self._resume_session_state(offer.transfer_id)
-        self._accept(conn, offer.transfer_id)
+        self._accept(conn, offer.transfer_id, folder=offer.root_name is not None)
         self._receive_files(conn, offer, session_dir, {}, resume=True)
 
     def _parse_offer(self, header, local):
@@ -342,7 +469,19 @@ class Receiver:
         if not isinstance(sender, str) or not sender or sender == local:
             raise OfferValidationError("sender is invalid or is the local device")
         items = header.get("files")
-        if not isinstance(items, list) or not items:
+        root_name = header.get("root_name")
+        if root_name is not None:
+            _validate_root_name(root_name)
+        directory_items = header.get("directories")
+        if directory_items is None:
+            directory_items = []
+        if not isinstance(directory_items, list):
+            raise OfferValidationError("directories must be a list")
+        directories = []
+        for entry in directory_items:
+            _validate_relative_path(entry, "directory path")
+            directories.append(entry)
+        if not isinstance(items, list) or (not items and root_name is None):
             raise OfferValidationError("offer has no files")
 
         seen = set()
@@ -364,17 +503,30 @@ class Receiver:
             sha = item.get("sha256")
             _validate_sha256(sha)
             _validate_name(name)
+            relative_path = item.get("relative_path")
+            if relative_path is not None:
+                _validate_relative_path(relative_path, "relative_path", name=name)
             if not _is_int(size) or size < 0:
                 raise OfferValidationError("size must be a non-negative integer")
             seen.add(file_id)
-            files.append(OfferFile(file_id, name, size, sha))
+            files.append(OfferFile(file_id, name, size, sha, relative_path))
 
-        return Offer(transfer_id, sender, local, tuple(files))
+        # Plain mode keeps the old rules, so new path invariants apply only
+        # once folder metadata is present.
+        if (
+            root_name is not None
+            or directories
+            or any(item.relative_path is not None for item in files)
+        ):
+            _check_path_invariants(files, directories)
+        return Offer(
+            transfer_id, sender, local, tuple(files), root_name, tuple(directories)
+        )
 
     def _resolve_conflicts(self, offer, session_dir):
         policies = {}
         for f in offer.files:
-            destination = session_dir / f.name
+            destination = self._destination_path(session_dir, f, offer.root_name)
             if not destination.exists():
                 continue
             try:
@@ -399,7 +551,7 @@ class Receiver:
                     file_id=f.file_id,
                     transfer_id=offer.transfer_id,
                     file_index=index,
-                    original_name=f.name,
+                    original_name=f.path,
                     final_name=None,
                     size_bytes=f.size,
                     sha256_expected=f.sha256,
@@ -484,7 +636,13 @@ class Receiver:
                 if self._file_state(f.file_id) == FileState.Completed:
                     continue
                 result = self._resume_one(
-                    conn, offer.transfer_id, f, part_path, session_dir, policies
+                    conn,
+                    offer.transfer_id,
+                    f,
+                    part_path,
+                    session_dir,
+                    policies,
+                    offer.root_name,
                 )
                 if result in ("cancel", "interrupted"):
                     return
@@ -492,11 +650,23 @@ class Receiver:
                     blocked = True
                 continue
             result = self._receive_one(
-                conn, offer.transfer_id, f, part_path, session_dir, policies
+                conn,
+                offer.transfer_id,
+                f,
+                part_path,
+                session_dir,
+                policies,
+                offer.root_name,
             )
             while result == "failed":
                 result = self._await_decision(
-                    conn, offer.transfer_id, f, part_path, session_dir, policies
+                    conn,
+                    offer.transfer_id,
+                    f,
+                    part_path,
+                    session_dir,
+                    policies,
+                    offer.root_name,
                 )
             if result in ("cancel", "interrupted"):
                 return
@@ -520,7 +690,9 @@ class Receiver:
             completed_at_ns=now,
         )
 
-    def _resume_one(self, conn, transfer_id, f, part_path, session_dir, policies):
+    def _resume_one(
+        self, conn, transfer_id, f, part_path, session_dir, policies, root_name
+    ):
         file_id = f.file_id
         offset = self._storage.get_latest_checkpoint(file_id).offset_bytes
         accepted = self._negotiate_resume(conn, transfer_id, f, offset)
@@ -550,7 +722,7 @@ class Receiver:
 
         writer.close()
         if self._verify_and_finalize(
-            conn, transfer_id, f, part_path, session_dir, policies
+            conn, transfer_id, f, part_path, session_dir, policies, root_name
         ):
             return "completed"
         if self._file_state(file_id) == FileState.Interrupted:
@@ -640,7 +812,9 @@ class Receiver:
             file_id, next_state, updated_at_ns=self._now_ns()
         )
 
-    def _receive_one(self, conn, transfer_id, f, part_path, session_dir, policies):
+    def _receive_one(
+        self, conn, transfer_id, f, part_path, session_dir, policies, root_name
+    ):
         file_id = f.file_id
         try:
             self._storage.update_file_state(
@@ -671,7 +845,7 @@ class Receiver:
 
         writer.close()
         if self._verify_and_finalize(
-            conn, transfer_id, f, part_path, session_dir, policies
+            conn, transfer_id, f, part_path, session_dir, policies, root_name
         ):
             return "completed"
         if self._file_state(file_id) == FileState.Interrupted:
@@ -697,6 +871,12 @@ class Receiver:
                         raise ProtocolViolation("COMPLETE for a different file")
                     if writer.offset != f.size:
                         raise ProtocolViolation("COMPLETE before all bytes arrived")
+                    break
+
+                if kind == "CANCEL":
+                    if header.get("transfer_id") != transfer_id:
+                        raise ProtocolViolation("CANCEL for a different transfer")
+                    cancelled = True
                     break
 
                 if kind != "CHUNK":
@@ -759,7 +939,9 @@ class Receiver:
             return "cancel"
         return None
 
-    def _await_decision(self, conn, transfer_id, f, part_path, session_dir, policies):
+    def _await_decision(
+        self, conn, transfer_id, f, part_path, session_dir, policies, root_name
+    ):
         file_id = f.file_id
         decision = self._control["decision"]
         while True:
@@ -781,7 +963,13 @@ class Receiver:
                 return self._skip_file(conn, transfer_id, file_id, part_path)
             if value == "retry":
                 result = self._retry_file(
-                    conn, transfer_id, f, part_path, session_dir, policies
+                    conn,
+                    transfer_id,
+                    f,
+                    part_path,
+                    session_dir,
+                    policies,
+                    root_name,
                 )
                 if result != "pending":
                     return result
@@ -818,7 +1006,9 @@ class Receiver:
             )
         return "skip"
 
-    def _retry_file(self, conn, transfer_id, f, part_path, session_dir, policies):
+    def _retry_file(
+        self, conn, transfer_id, f, part_path, session_dir, policies, root_name
+    ):
         file_id = f.file_id
         record = self._storage.get_transfer_file(file_id)
         sha_mismatch = record.last_error_code == "HASH_MISMATCH"
@@ -877,7 +1067,7 @@ class Receiver:
 
         writer.close()
         if self._verify_and_finalize(
-            conn, transfer_id, f, part_path, session_dir, policies
+            conn, transfer_id, f, part_path, session_dir, policies, root_name
         ):
             return "completed"
         if self._file_state(file_id) == FileState.Interrupted:
@@ -1001,7 +1191,7 @@ class Receiver:
         return "resumed"
 
     def _verify_and_finalize(
-        self, conn, transfer_id, f, part_path, session_dir, policies
+        self, conn, transfer_id, f, part_path, session_dir, policies, root_name
     ):
         file_id = f.file_id
         try:
@@ -1034,13 +1224,15 @@ class Receiver:
             return False
 
         destination = self._resolve_destination(
-            session_dir, f.name, policies.get(file_id, "rename")
+            self._destination_path(session_dir, f, root_name),
+            policies.get(file_id, "rename"),
         )
         if not _is_inside(destination, session_dir):
             self._fail_verifying(transfer_id, file_id, code="UNSAFE_PATH")
             return False
 
         try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
             os.replace(part_path, destination)
         except OSError:
             self._fail_verifying(transfer_id, file_id)
@@ -1069,14 +1261,18 @@ class Receiver:
         self._send_complete_ack(conn, transfer_id, file_id)
         return True
 
-    def _resolve_destination(self, session_dir, name, policy):
-        destination = session_dir / name
+    def _destination_path(self, session_dir, f, root_name):
+        base = session_dir / root_name if root_name is not None else session_dir
+        return base.joinpath(*f.path.split("/"))
+
+    def _resolve_destination(self, destination, policy):
         if policy == "overwrite" or not destination.exists():
             return destination
-        stem, suffix = os.path.splitext(name)
+        directory = destination.parent
+        stem, suffix = os.path.splitext(destination.name)
         counter = 1
         while True:
-            candidate = session_dir / "{} ({}){}".format(stem, counter, suffix)
+            candidate = directory / "{} ({}){}".format(stem, counter, suffix)
             if not candidate.exists():
                 return candidate
             counter += 1
@@ -1208,15 +1404,15 @@ class Receiver:
             },
         )
 
-    def _accept(self, conn, transfer_id):
-        self._send(
-            conn,
-            {
-                "type": "ACCEPT",
-                "protocol_version": PROTOCOL_VERSION,
-                "transfer_id": transfer_id,
-            },
-        )
+    def _accept(self, conn, transfer_id, folder=False):
+        header = {
+            "type": "ACCEPT",
+            "protocol_version": PROTOCOL_VERSION,
+            "transfer_id": transfer_id,
+        }
+        if folder:
+            header["folder_layout"] = True
+        self._send(conn, header)
 
     def _send_ack(self, conn, transfer_id, file_id, offset):
         if self._check_cancel():
