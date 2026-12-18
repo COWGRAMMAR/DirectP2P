@@ -310,7 +310,7 @@ def run_cli(app, *, stdin=sys.stdin, stdout=sys.stdout):
                     )
             elif command == "cancel":
                 write(
-                    "cancelled"
+                    "cancel requested"
                     if app.cancel_transfer()
                     else "no active incoming transfer"
                 )
