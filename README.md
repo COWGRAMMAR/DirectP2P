@@ -11,7 +11,7 @@
 [![license-MIT](https://img.shields.io/badge/license-MIT-green?style=for-the-badge)](LICENSE)
 [![made%20in-Indonesia](https://img.shields.io/badge/made%20in-Indonesia-red?style=for-the-badge)](https://github.com/COWGRAMMAR/DirectP2P)
 
-[![build-exe](https://img.shields.io/badge/build-exe-blue?style=flat-square)](docs/build.md)
+[![run-guide](https://img.shields.io/badge/run-guide-blue?style=flat-square)](docs/run.md)
 [![PRs-welcome](https://img.shields.io/badge/PRs-welcome-brightgreen?style=flat-square)](CONTRIBUTING.md)
 
 </div>
@@ -47,7 +47,7 @@ DirectP2P adalah aplikasi transfer file peer-to-peer melalui jaringan LAN yang d
 
 ## 📥 Unduhan
 
-Berkas executable Windows belum diterbitkan sebagai aset rilis. Bangun sendiri dengan `.\build.bat` dari akar repositori, atau gunakan aplikasi langsung dari sumber dengan `python -m src.main`.
+Berkas executable Windows belum diterbitkan sebagai aset rilis. Bangun sendiri dengan `.\build.ps1` dari akar repositori, atau jalankan langsung dari sumber dengan `python -m src.main`. Lihat [docs/run.md](docs/run.md) untuk langkah lengkap.
 
 ## 🚀 Mulai Cepat
 
@@ -65,33 +65,14 @@ Dengan **conda** (direkomendasikan):
 .\setup.ps1
 ```
 
-Atau **tanpa conda** (`.venv` ketat, jangan Python sistem):
-
-```bash
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-uv pip install -r requirements.txt
-```
-
-Kemudian jalankan:
+Tanpa conda, `setup.ps1` membuat `.venv` di akar repositori. Jalankan setup sekali, lalu:
 
 ```powershell
+.\setup.ps1
 .\launch.ps1
 ```
 
-Atau jalankan langsung:
-
-```bash
-python -m src.main
-```
-
-Antarmuka TUI:
-
-```bash
-python -m src.main --tui
-```
-
-Tanpa flag `--tui`, aplikasi berjalan sebagai CLI interaktif. Gunakan `--tui` untuk antarmuka terminal penuh. File yang diterima disimpan ke `~/Downloads/DirectP2P/<DD-MM-YYYY>/` secara default; ubah lewat perintah `dest`, perintah `dest --pick`, atau tombol `Folder` di TUI.
+TUI adalah mode default. Gunakan `.\launch.ps1 --cli` untuk CLI. File yang diterima disimpan ke `~/Downloads/DirectP2P/<DD-MM-YYYY>/` secara default; ubah lewat perintah `dest`, `dest --pick`, atau tombol `Folder` di TUI.
 
 Layar pertama menampilkan daftar perangkat yang terhubung. Pilih perangkat lalu tekan `Enter` untuk masuk tampilan utama. Di tampilan utama ada bar perintah di bawah untuk mengetik perintah CLI (`help`, `send`, `dest`, `pause`, `resume`, `history`, dan lainnya) sekaligus tombol yang bisa diklik.
 
@@ -106,7 +87,7 @@ python -m unittest discover -s tests -v
 Bungkus executable Windows dengan PyInstaller:
 
 ```powershell
-.\build.bat
+.\build.ps1
 ```
 
 Output: `dist/DirectP2P.exe`. Executable mandiri yang berjalan tanpa setup Python manual.
@@ -119,7 +100,7 @@ Bangun ulang setelah mengubah impor atau menambah modul. Simpan hasil build tera
 |----------|--------|
 | `.\setup.ps1` | Buat lingkungan conda `directp2p` dan pasang dependensi dengan uv |
 | `.\launch.ps1` | Mulai aplikasi DirectP2P |
-| `.\build.bat` | Bangun executable Windows via PyInstaller |
+| `.\build.ps1` | Bangun executable Windows via PyInstaller |
 | `python -m unittest discover -s tests -v` | Jalankan seluruh suite tes |
 
 ### ⌨️ Pintasan Keyboard (TUI)

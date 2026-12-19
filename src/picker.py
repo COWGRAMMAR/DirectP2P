@@ -10,7 +10,18 @@ def _enable_dpi_awareness():
             pass
 
 
+import os
+
+
+def _require_display():
+    if os.name != "nt" and not (
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    ):
+        raise RuntimeError("no display available; type the path directly")
+
+
 def pick_files(title="Select files to send"):
+    _require_display()
     import tkinter as tk
     from tkinter import filedialog
 
@@ -32,6 +43,7 @@ def pick_files(title="Select files to send"):
 
 
 def pick_directory(title="Select destination folder"):
+    _require_display()
     import tkinter as tk
     from tkinter import filedialog
 

@@ -356,6 +356,18 @@ class SenderTestBase(unittest.TestCase):
         return result, peer
 
 
+class PrepareFilesTests(unittest.TestCase):
+    def test_prepare_files_cancel_raises(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.bin"
+            path.write_bytes(b"data")
+            event = threading.Event()
+            event.set()
+            with self.assertRaises(SenderCancelled) as ctx:
+                prepare_files([path], cancel_event=event, transfer_id="t1")
+            self.assertEqual(ctx.exception.transfer_id, "t1")
+
+
 class OfferTests(SenderTestBase):
     def test_offer_metadata_on_wire(self):
         path = self.write_file("meta.bin", b"metadata")

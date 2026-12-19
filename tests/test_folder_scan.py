@@ -1,11 +1,16 @@
 import os
 import stat
+import threading
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from src.transfer.folder_scan import _check_relative_path, scan_folder
+from src.transfer.folder_scan import (
+    FolderScanCancelled,
+    _check_relative_path,
+    scan_folder,
+)
 
 
 def symlinks_supported():
@@ -39,6 +44,21 @@ class FolderScanTests(unittest.TestCase):
 
     def relative_files(self, scan):
         return [entry.relative_path for entry in scan.files]
+
+    def test_cancel_event_before_scan_raises(self):
+        self.write("a.txt")
+        event = threading.Event()
+        event.set()
+        with self.assertRaises(FolderScanCancelled):
+            scan_folder(self.root, cancel_event=event)
+
+    def test_cancel_event_during_walk_raises(self):
+        for index in range(20):
+            self.write("dir{}/file{}.txt".format(index, index))
+        event = mock.Mock()
+        event.is_set.side_effect = [False, False, True]
+        with self.assertRaises(FolderScanCancelled):
+            scan_folder(self.root, cancel_event=event)
 
     def test_single_file(self):
         path = self.write("a.txt", b"aaa")

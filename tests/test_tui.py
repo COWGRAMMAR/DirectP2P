@@ -5,14 +5,17 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from textual.widgets import Input, Static
+from textual.theme import BUILTIN_THEMES
+from textual.widgets import Input, OptionList, Static
 
 from src.tui.app import (
     DeviceListScreen,
     DirectP2PApp,
     HistoryScreen,
     MainScreen,
+    QuitScreen,
     SendScreen,
+    ThemeScreen,
 )
 
 
@@ -150,6 +153,59 @@ class TuiSmokeTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(app.screen, DeviceListScreen)
             table = app.screen.query_one("#peers")
             self.assertEqual(table.row_count, 1)
+
+    async def test_theme_selector_previews_and_restores(self):
+        fake = FakeApplication()
+        fake.devices = [_peer()]
+        app = DirectP2PApp(fake)
+        async with app.run_test() as pilot:
+            original = app.theme
+            await pilot.press("ctrl+t")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, ThemeScreen)
+            names = list(BUILTIN_THEMES)
+            option_list = app.screen.query_one("#theme-list", OptionList)
+            option_list.highlighted = names.index("nord")
+            await pilot.pause()
+            self.assertEqual(app.theme, "nord")
+            await pilot.press("escape")
+            await pilot.pause()
+            self.assertEqual(app.theme, original)
+
+            await pilot.press("ctrl+t")
+            await pilot.pause()
+            app.screen.query_one("#theme-list", OptionList).highlighted = names.index(
+                "gruvbox"
+            )
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertEqual(app.theme, "gruvbox")
+
+    async def test_q_requires_confirmation_before_exit(self):
+        fake = FakeApplication()
+        fake.devices = [_peer()]
+        app = DirectP2PApp(fake)
+        async with app.run_test() as pilot:
+            with mock.patch.object(app, "exit") as exit_app:
+                await pilot.press("q")
+                await pilot.pause()
+                self.assertIsInstance(app.screen, QuitScreen)
+                dialog = app.screen.query_one(".quit-dialog")
+                self.assertLess(dialog.region.width, app.size.width - 10)
+                self.assertLess(dialog.region.height, app.size.height - 10)
+                exit_app.assert_not_called()
+
+                await pilot.press("n")
+                await pilot.pause()
+                self.assertIsInstance(app.screen, DeviceListScreen)
+                exit_app.assert_not_called()
+
+                await pilot.press("q")
+                await pilot.pause()
+                await pilot.press("y")
+                await pilot.pause()
+                exit_app.assert_called_once()
 
     async def test_selecting_device_opens_main_screen(self):
         fake = FakeApplication()
@@ -301,7 +357,11 @@ class TuiSmokeTests(unittest.IsolatedAsyncioTestCase):
                     "root_name": "Big",
                     "directory_count": 1,
                     "files": [
-                        {"name": "f{}.bin".format(i), "relative_path": "Big/f{}.bin".format(i), "size": 1}
+                        {
+                            "name": "f{}.bin".format(i),
+                            "relative_path": "Big/f{}.bin".format(i),
+                            "size": 1,
+                        }
                         for i in range(200)
                     ],
                 }
@@ -596,7 +656,7 @@ class TuiFolderTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any("no active transfer" in line for line in logs))
             fake.cancel_result = True
             app.screen.action_cancel()
-            self.assertIn("cancelled", logs)
+            self.assertIn("cancel requested", logs)
             app._handle_event(
                 SimpleNamespace(
                     kind="transfer_finished",
@@ -691,15 +751,12 @@ class TuiFolderTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Folder: Empty", summary)
             self.assertIn("0 file(s), 2 directory(es)", summary)
 
-
     async def test_conflict_screen_mounts_and_scrolls_long_path(self):
         fake = FakeApplication()
         app = DirectP2PApp(fake)
         async with app.run_test(size=(50, 16)) as pilot:
             await pilot.pause()
-            app._ask_conflict(
-                {"name": "a" * 80, "destination": "C:/" + "folder/" * 20}
-            )
+            app._ask_conflict({"name": "a" * 80, "destination": "C:/" + "folder/" * 20})
             await pilot.pause()
             self.assertEqual(app.screen.file_name, "a" * 80)
             scroll = app.screen.query_one("#conflict-scroll")
@@ -770,6 +827,10 @@ class TuiFolderTests(unittest.IsolatedAsyncioTestCase):
                 }
             )
             await pilot.pause()
+            summary = str(app.screen.query_one("#offer-summary").content)
+            self.assertIn("200 file(s)", summary)
+            self.assertIn("... and 180 more", summary)
+            self.assertNotIn("Big/f199.bin", summary)
             dialog = app.screen.query_one(".offer-dialog")
             buttons = app.screen.query_one(".offer-actions")
             scroll = app.screen.query_one("#offer-scroll")

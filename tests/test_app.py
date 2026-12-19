@@ -29,7 +29,7 @@ from src.network.protocol import (
 from src.storage import Storage, StorageError, open_storage
 from src.storage.models import TransferFileRecord, TransferRecord
 from src.transfer import sender
-from src.transfer.folder_scan import scan_folder
+from src.transfer.folder_scan import FolderScanCancelled, scan_folder
 from src.transfer.state import FileState, SessionState
 
 
@@ -1093,7 +1093,7 @@ class ApplicationTestCase(unittest.TestCase):
         scan_calls = []
         sender_calls = {}
 
-        def fake_scan(root):
+        def fake_scan(root, cancel_event=None):
             scan_calls.append(root)
             return scanned
 
@@ -1594,11 +1594,45 @@ class ApplicationTestCase(unittest.TestCase):
         self.assertTrue(self.app.cancel_transfer())
         self.assertTrue(control["cancel_event"].is_set())
 
-    def test_cancel_outgoing_returns_false(self):
+    def test_cancel_outgoing_returns_false_without_event(self):
         control = self._make_control()
         self.app._active_direction = "outgoing"
         self.assertFalse(self.app.cancel_transfer())
         self.assertFalse(control["cancel_event"].is_set())
+
+    def test_cancel_outgoing_sets_cancel_event(self):
+        cancel_event = threading.Event()
+        self.app._active_direction = "outgoing"
+        self.app._outgoing_cancel = cancel_event
+        self.assertTrue(self.app.cancel_transfer())
+        self.assertTrue(cancel_event.is_set())
+
+    def test_cancel_during_folder_scan_releases_busy(self):
+        folder = Path(self._tmp.name) / "scan"
+        folder.mkdir()
+        events = self._events()
+
+        def fake_scan(root, cancel_event=None):
+            if cancel_event is not None and cancel_event.is_set():
+                raise FolderScanCancelled()
+            return mock.Mock(
+                root_name="scan",
+                files=(),
+                directories=(),
+                skipped_symlinks=0,
+                file_count=0,
+                directory_count=0,
+            )
+
+        with mock.patch("src.app.scan_folder", side_effect=fake_scan):
+            self.app._claim("outgoing")
+            cancel_event = self.app._outgoing_cancel
+            cancel_event.set()
+            self.app._send_worker("peer", "127.0.0.1", 1, None, folder_root=str(folder))
+        self.assertFalse(self.app.is_busy())
+        finished = [e for e in events if e.kind == "transfer_finished"]
+        self.assertEqual(len(finished), 1)
+        self.assertEqual(finished[0].data["status"], {"session_state": "Cancelled"})
 
     def test_cancel_without_active_transfer_returns_false(self):
         self.assertFalse(self.app.cancel_transfer())

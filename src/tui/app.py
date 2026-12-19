@@ -16,16 +16,19 @@ from textual.widgets import (
     Header,
     Input,
     Label,
+    OptionList,
     RichLog,
     Static,
 )
+from textual.theme import BUILTIN_THEMES
+from textual.widgets._option_list import Option
 
 HELP = (
     "commands: help | devices | dest [path|--pick] | "
     "send <path|folder> [path...] | send --pick | send --pick-folder | "
     "accept | reject | conflict <overwrite|rename|skip> | cancel | pause | "
     "retry | skip | resume <transfer-id> [file-id] | pending | status | "
-    "history [n] | back | quit"
+    "history [n] | theme | back | quit"
 )
 
 STATE_STYLE = {
@@ -97,13 +100,13 @@ class OfferScreen(ModalScreen[bool]):
                     len(self.files), self.directory_count, _format_size(total)
                 ),
             ]
-            lines.extend(
-                "  " + (f.get("relative_path") or f.get("name", "?"))
-                for f in self.files
-            )
+            names = [f.get("relative_path") or f.get("name", "?") for f in self.files]
         else:
             lines = ["{} file(s):".format(len(self.files))]
-            lines.extend("  " + f.get("name", "?") for f in self.files)
+            names = [f.get("name", "?") for f in self.files]
+        lines.extend("  " + name for name in names[:20])
+        if len(names) > 20:
+            lines.append("  ... and {} more".format(len(names) - 20))
         yield Vertical(
             Label("Incoming transfer from {}".format(self.peer_device_id)),
             Horizontal(
@@ -131,6 +134,83 @@ class OfferScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
+class ThemeScreen(ModalScreen[str | None]):
+    BINDINGS = [
+        Binding("escape", "cancel", "Cancel"),
+        Binding("enter", "apply", "Apply"),
+    ]
+
+    def __init__(self, current_theme, original_theme):
+        super().__init__()
+        self.current_theme = current_theme
+        self.original_theme = original_theme
+
+    def compose(self) -> ComposeResult:
+        theme_names = list(BUILTIN_THEMES)
+        options = [
+            Option(name.replace("-", " ").title(), id=name) for name in theme_names
+        ]
+        yield Vertical(
+            Label("Theme"),
+            OptionList(*options, id="theme-list"),
+            Static(
+                "Move to preview. Enter keeps, Esc restores.",
+                id="theme-hint",
+            ),
+            classes="theme-dialog",
+        )
+
+    def on_mount(self):
+        names = list(BUILTIN_THEMES)
+        if self.current_theme in names:
+            self.query_one("#theme-list", OptionList).highlighted = names.index(
+                self.current_theme
+            )
+
+    def on_option_list_option_highlighted(self, event):
+        if event.option_list.id != "theme-list":
+            return
+        theme = str(event.option.id)
+        self.current_theme = theme
+        self.app.theme = theme
+
+    def action_cancel(self):
+        self.app.theme = self.original_theme
+        self.dismiss(None)
+
+    def action_apply(self):
+        self.dismiss(self.current_theme)
+
+
+class QuitScreen(ModalScreen[bool]):
+    BINDINGS = [
+        Binding("y", "confirm", "Exit"),
+        Binding("n", "cancel", "Stay"),
+        Binding("escape", "cancel", "Stay"),
+    ]
+
+    def compose(self) -> ComposeResult:
+        yield Vertical(
+            Label("Exit DirectP2P?"),
+            Static("Press y to exit or n to stay.", id="quit-message"),
+            Horizontal(
+                Button("Exit", id="confirm"),
+                Button("Stay", id="cancel"),
+                classes="quit-actions",
+            ),
+            classes="quit-dialog",
+        )
+
+    def on_button_pressed(self, event):
+        self.dismiss(event.button.id == "confirm")
+
+    def action_confirm(self):
+        self.dismiss(True)
+
+    def action_cancel(self):
+        self.dismiss(False)
+
+
 class ConflictScreen(ModalScreen[str]):
     BINDINGS = [Binding("escape", "rename", "Rename")]
 
@@ -144,9 +224,7 @@ class ConflictScreen(ModalScreen[str]):
             Label("Name conflict"),
             VerticalScroll(
                 Static(
-                    "{} already exists at\n{}".format(
-                        self.file_name, self.destination
-                    ),
+                    "{} already exists at\n{}".format(self.file_name, self.destination),
                     id="conflict-message",
                 ),
                 id="conflict-scroll",
@@ -300,9 +378,7 @@ class SendScreen(ModalScreen[list]):
         raw = event.value
         if self._picked is not None and raw == self._picked_text:
             return
-        candidates = [
-            p.strip() for p in raw.replace("\n", ";").split(";") if p.strip()
-        ]
+        candidates = [p.strip() for p in raw.replace("\n", ";").split(";") if p.strip()]
         if candidates and all(os.path.exists(p) for p in candidates):
             self._start_preview(candidates)
 
@@ -616,7 +692,7 @@ class DeviceListScreen(Screen):
         self.query_one("#destination", Input).value = resolved
 
     def action_quit_app(self):
-        self.app.exit()
+        self.app.push_screen(QuitScreen(), self.app.on_quit_confirmed)
 
 
 class MainScreen(Screen):
@@ -771,7 +847,9 @@ class MainScreen(Screen):
                     )
             elif command == "cancel":
                 self.write(
-                    "cancelled" if app.cancel_transfer() else "no active transfer"
+                    "cancel requested"
+                    if app.cancel_transfer()
+                    else "no active transfer"
                 )
             elif command == "pause":
                 self.write(
@@ -798,6 +876,8 @@ class MainScreen(Screen):
                 self._command_status()
             elif command == "history":
                 self.action_history()
+            elif command == "theme":
+                self.app.push_screen(ThemeScreen(self.app.theme, self.app.theme))
             elif command == "back":
                 self.action_back()
             elif command == "quit":
@@ -962,7 +1042,7 @@ class MainScreen(Screen):
 
     def action_cancel(self):
         if self.app.application.cancel_transfer():
-            self.write("cancelled")
+            self.write("cancel requested")
         else:
             self.write("no active transfer")
 
@@ -983,12 +1063,15 @@ class MainScreen(Screen):
         self.app.open_devices()
 
     def action_quit_app(self):
-        self.app.exit()
+        self.app.push_screen(QuitScreen(), self.app.on_quit_confirmed)
 
 
 class DirectP2PApp(App):
     TITLE = "DirectP2P"
-    BINDINGS = [Binding("q", "quit_app", "Quit")]
+    BINDINGS = [
+        Binding("q", "quit_app", "Quit"),
+        Binding("ctrl+t", "theme", "Theme"),
+    ]
 
     DEFAULT_CSS = """
     Screen {
@@ -1115,6 +1198,64 @@ class DirectP2PApp(App):
 
     .dialog Label, .dialog Static, .dialog Input, .offer-dialog Label {
         width: 100%;
+    }
+
+    .quit-dialog {
+        width: 48;
+        height: auto;
+        max-width: 80%;
+        border: round $surface-lighten-3;
+        padding: 1 2;
+        background: $surface;
+    }
+
+    .quit-dialog Label, .quit-dialog Static {
+        width: 100%;
+    }
+
+    .quit-actions {
+        width: 100%;
+        height: auto;
+        margin-top: 1;
+    }
+
+    .quit-actions Button {
+        width: 1fr;
+        max-width: 20;
+        min-width: 12;
+        height: 3;
+        border: round $surface-lighten-3;
+        background: $surface-lighten-2;
+        color: $text;
+        text-style: none;
+        margin-right: 1;
+    }
+
+    .theme-dialog {
+        width: 56;
+        height: auto;
+        max-width: 80%;
+        border: round $surface-lighten-3;
+        padding: 1 2;
+        background: $surface;
+    }
+
+    .theme-dialog Label, .theme-dialog Static, .theme-dialog OptionList {
+        width: 100%;
+    }
+
+    #theme-list {
+        height: 18;
+        max-height: 60%;
+        margin: 1 0;
+    }
+
+    .quit-actions Button:focus {
+        background-tint: white 10%;
+    }
+
+    .quit-actions #confirm {
+        color: $error;
     }
 
     .dialog-actions, .offer-actions {
@@ -1318,8 +1459,15 @@ class DirectP2PApp(App):
             state,
         )
 
+    def on_quit_confirmed(self, confirmed):
+        if confirmed:
+            self.exit()
+
+    def action_theme(self):
+        self.push_screen(ThemeScreen(self.theme, self.theme))
+
     def action_quit_app(self):
-        self.exit()
+        self.push_screen(QuitScreen(), self.on_quit_confirmed)
 
 
 def run_tui(application):

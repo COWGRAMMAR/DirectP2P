@@ -93,12 +93,14 @@ class SendResult:
     completed_file_ids: tuple[str, ...]
 
 
-def prepare_files(paths):
+def prepare_files(paths, cancel_event=None, transfer_id=None):
     paths = list(paths)
     if not paths:
         raise ValueError("no files to send")
     prepared = []
     for item in paths:
+        if cancel_event is not None and cancel_event.is_set():
+            raise SenderCancelled(transfer_id)
         path = Path(item)
         fingerprint = source_fingerprint(path)
         prepared.append(
@@ -211,12 +213,19 @@ class Sender:
         folder=None,
     ):
         if resume is None:
+            transfer_id = str(uuid.uuid4())
             if folder is None:
-                files = prepare_files(paths)
+                files = prepare_files(
+                    paths, cancel_event=self._cancel_event, transfer_id=transfer_id
+                )
             else:
                 # An empty folder still produces a valid OFFER from root_name and directories.
                 scanned = (
-                    prepare_files([entry.path for entry in folder.files])
+                    prepare_files(
+                        [entry.path for entry in folder.files],
+                        cancel_event=self._cancel_event,
+                        transfer_id=transfer_id,
+                    )
                     if folder.files
                     else []
                 )
@@ -224,7 +233,6 @@ class Sender:
                     replace(outgoing, relative_path=entry.relative_path)
                     for outgoing, entry in zip(scanned, folder.files)
                 ]
-            transfer_id = str(uuid.uuid4())
             sender_device_id = self._device_id or self._storage.get_device_id()
             offer = self._offer_header(
                 transfer_id,
@@ -281,9 +289,7 @@ class Sender:
             self._check_cancel(transfer_id, conn)
             send_message(conn, offer)
             try:
-                response, _ = self._recv_with_cancel(
-                    conn, transfer_id, OFFER_TIMEOUT
-                )
+                response, _ = self._recv_with_cancel(conn, transfer_id, OFFER_TIMEOUT)
             except OSError:
                 if self._is_cancelled():
                     self._cancel_session(transfer_id)

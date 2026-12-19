@@ -16,7 +16,7 @@ from src.network.protocol import (
 )
 from src.storage import TransferSessionDetail, open_storage
 from src.storage.errors import StorageError
-from src.transfer.folder_scan import scan_folder
+from src.transfer.folder_scan import FolderScanCancelled, scan_folder
 from src.transfer.receiver import Receiver
 from src.transfer.sender import OfferTooLargeError, Sender, SenderCancelled
 from src.transfer.state import FileState, SessionState
@@ -618,7 +618,14 @@ class Application:
 
             if folder_root is not None:
                 try:
-                    folder = scan_folder(folder_root)
+                    folder = scan_folder(folder_root, cancel_event=cancel_event)
+                except FolderScanCancelled:
+                    cancelled = True
+                    with self._lock:
+                        self._last_error = None
+                        if resume is None:
+                            self._active_transfer_id = None
+                    return
                 except (OSError, ValueError) as exc:
                     error = "folder cannot be sent: {}".format(exc)
                     with self._lock:
